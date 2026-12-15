@@ -743,9 +743,13 @@ static void dragBy(float d) {
     if ((pull > 0.f) != (np > 0.f)) { pull = 0; ovX = 0; d = np; }   // came back inside: the rest scrolls normally
     else { pull = np; ovX = rubber(pull); return; }
   }
-  float got = scrollBy(d);
-  float ex = d - got;
-  if (ex != 0.f && maxScroll() > 0.f) { pull = ex; ovX = rubber(pull); }
+  // How far the drag goes past an end is computed from the target position, not as `d - (what scrollBy
+  // moved)`: that subtraction leaves a float residue (about 1e-6) in the middle of the list, which was
+  // mistaken for an overscroll and froze the content.
+  float mx = maxScroll(), tgt = ((view == LIST) ? listScroll : gridScroll) + d;
+  float ex = tgt < 0.f ? tgt : (tgt > mx ? tgt - mx : 0.f);
+  scrollBy(d);
+  if (ex != 0.f && mx > 0.f) { pull = ex; ovX = rubber(pull); }
 }
 
 static void stepSpring(float dt) {   // exact solution of a critically damped spring: no drift at any frame rate
