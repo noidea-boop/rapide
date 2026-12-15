@@ -426,6 +426,36 @@ static void uploader() {
   }
 }
 
+// Highest refresh rate the panel supports (Display.getSupportedModes). Asking for a rate the panel
+// can't do (e.g. 120 on a 90 Hz screen) can make the system fall back to 60.
+static float maxHz() {
+  float best = 60.f;
+  env->PushLocalFrame(32);
+  jclass ac = env->GetObjectClass(act);
+  jobject wm = env->CallObjectMethod(act, env->GetMethodID(ac, "getWindowManager", "()Landroid/view/WindowManager;"));
+  if (!env->ExceptionCheck() && wm) {
+    jobject d = env->CallObjectMethod(wm, env->GetMethodID(env->GetObjectClass(wm), "getDefaultDisplay", "()Landroid/view/Display;"));
+    if (!env->ExceptionCheck() && d) {
+      jclass dc = env->GetObjectClass(d);
+      jobjectArray modes = (jobjectArray) env->CallObjectMethod(d, env->GetMethodID(dc, "getSupportedModes", "()[Landroid/view/Display$Mode;"));
+      if (!env->ExceptionCheck() && modes) {
+        jclass mc = env->FindClass("android/view/Display$Mode");
+        jmethodID gr = env->GetMethodID(mc, "getRefreshRate", "()F");
+        int n = env->GetArrayLength(modes);
+        for (int i = 0; i < n; i++) {
+          jobject m = env->GetObjectArrayElement(modes, i);
+          float hz = env->CallFloatMethod(m, gr);
+          if (hz > best && hz <= 240.f) best = hz;
+          env->DeleteLocalRef(m);
+        }
+      }
+    }
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->PopLocalFrame(nullptr);
+  return best;
+}
+
 // ------------------------------------------------------------------ EGL
 static void initWindow(ANativeWindow* w) {
   if (dpy == EGL_NO_DISPLAY) {
@@ -443,7 +473,7 @@ static void initWindow(ANativeWindow* w) {
     if (ctx2 != EGL_NO_CONTEXT && pb != EGL_NO_SURFACE) upT = std::thread(uploader);
     else upState = 2;
   }
-  ANativeWindow_setFrameRate(w, 120.f, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);   // ask for the high refresh rate
+  ANativeWindow_setFrameRate(w, maxHz(), ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);   // ask for the high refresh rate
   surf = eglCreateWindowSurface(dpy, cfg, w, nullptr);
   eglMakeCurrent(dpy, surf, surf, ctx);
   eglSwapInterval(dpy, 1);
