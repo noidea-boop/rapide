@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <android/data_space.h>
 #include <atomic>
 #include <time.h>
 #include <algorithm>
@@ -48,10 +50,10 @@ static double nowMs() {
 }
 
 // ------------------------------------------------------------------ data
-struct Img { int64_t id; std::string path; };
+struct Img { int64_t id; std::string path; int64_t mt; };
 struct Folder { std::string name; std::vector<int> items; };   // items: indexes into imgs
 struct ScanRes { std::vector<Img> imgs; std::vector<Folder> folders; };
-struct Job { int64_t id; std::string path; };
+struct Job { int64_t id = 0; std::string path; int64_t mt = 0; };
 struct Res { int64_t id = 0; int w = 0, h = 0; bool full = false; std::vector<uint8_t> px; };
 struct Rdy { int64_t id; GLuint t; int w, h; bool full; };   // uploaded texture, handed back to main   // w == 0 -> failed
 struct FullReq { bool has = false; int64_t id = 0; std::string path; int w = 0, h = 0; };
@@ -73,6 +75,9 @@ static std::vector<Folder> folders;    // main thread only
 static std::mutex mu;
 static std::condition_variable cv;
 static std::deque<Job> wanted;
+static std::vector<Job> warmList;             // every image: workers fill the disk cache in idle time
+static size_t warmPos;
+static std::string cacheDir;
 static std::unordered_set<int64_t> pending;   // picked up by a worker, not yet uploaded
 static std::deque<Res> done;                  // decoded, waiting for the upload thread
 static std::vector<Rdy> ready;                // uploaded, waiting for main to adopt
@@ -213,9 +218,10 @@ static ScanRes scan(JNIEnv* e) {
   jobject uri = e->GetStaticObjectField(mc, e->GetStaticFieldID(mc, "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;"));
   jobject cr = e->CallObjectMethod(act, e->GetMethodID(ac, "getContentResolver", "()Landroid/content/ContentResolver;"));
   jclass crc = e->FindClass("android/content/ContentResolver");
-  jobjectArray proj = e->NewObjectArray(2, sc, nullptr);
+  jobjectArray proj = e->NewObjectArray(3, sc, nullptr);
   e->SetObjectArrayElement(proj, 0, e->NewStringUTF("_id"));
   e->SetObjectArrayElement(proj, 1, e->NewStringUTF("_data"));
+  e->SetObjectArrayElement(proj, 2, e->NewStringUTF("date_modified"));
   jmethodID q = e->GetMethodID(crc, "query",
       "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;");
   jobject cur = e->CallObjectMethod(cr, q, uri, proj, (jobject) nullptr, (jobject) nullptr,
@@ -252,7 +258,8 @@ static ScanRes scan(JNIEnv* e) {
     }
     int idx = (int) out.imgs.size();
     out.folders[fi].items.push_back(idx);
-    out.imgs.push_back(Img{(int64_t) e->CallLongMethod(cur, getL, 0), std::move(p)});
+    int64_t iid = e->CallLongMethod(cur, getL, 0), imt = e->CallLongMethod(cur, getL, 2);
+    out.imgs.push_back(Img{iid, std::move(p), imt});
   }
   e->CallVoidMethod(cur, closeM);
   if (e->ExceptionCheck()) e->ExceptionClear();
@@ -546,25 +553,84 @@ static bool decodeFile(const std::string& path, bool thumb, int maxW, int maxH, 
   return ok;
 }
 
-static void worker() {
+// Disk thumbnail cache: small JPEGs (about 15 KB each) in the app's private dir, keyed by id + mtime.
+struct WCtx { int fd; bool ok; };
+static bool wcb(void* c, const void* d, size_t n) {
+  WCtx* w = (WCtx*) c;
+  const char* p = (const char*) d;
+  while (n) {
+    ssize_t k = write(w->fd, p, n);
+    if (k <= 0) { w->ok = false; return false; }
+    p += k;
+    n -= (size_t) k;
+  }
+  return true;
+}
+
+static void writeCache(const std::string& path, const Res& r) {
+  if (r.w <= 0 || r.px.size() < (size_t) r.w * r.h * 4) return;
+  std::string tmp = path + "." + std::to_string(gettid());
+  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) return;
+  AndroidBitmapInfo bi;
+  memset(&bi, 0, sizeof bi);
+  bi.width = (uint32_t) r.w;
+  bi.height = (uint32_t) r.h;
+  bi.stride = (uint32_t) r.w * 4;
+  bi.format = ANDROID_BITMAP_FORMAT_RGBA_8888;
+  WCtx w{fd, true};
+  int rc = AndroidBitmap_compress(&bi, ADATASPACE_SRGB, r.px.data(), ANDROID_BITMAP_COMPRESS_FORMAT_JPEG, 85, &w, wcb);
+  close(fd);
+  if (rc == ANDROID_BITMAP_RESULT_SUCCESS && w.ok) rename(tmp.c_str(), path.c_str());
+  else unlink(tmp.c_str());
+}
+
+static std::string cachePath(const Job& j) {
+  return cacheDir + "/" + std::to_string((long long) j.id) + "_" + std::to_string((long long) j.mt) + ".j";
+}
+
+static bool decodeThumb(const Job& j, Res& r) {
+  std::string cp = cachePath(j);
+  if (decodeFile(cp, false, 16384, 16384, r)) return true;   // cache hit: tiny file, no scaling
+  if (!decodeFile(j.path, true, 0, 0, r)) return false;
+  writeCache(cp, r);
+  return true;
+}
+
+static void worker(int idx) {
   setpriority(PRIO_PROCESS, gettid(), 10);   // never compete with the UI thread
+  const bool warmer = idx < 2;               // two workers fill the cache while nothing else is wanted
   for (;;) {
     Job j;
     FullReq fr;
-    bool full = false;
+    bool full = false, warm = false;
     {
       std::unique_lock<std::mutex> lk(mu);
-      cv.wait(lk, [] { return quitting || fullReq.has || (!wanted.empty() && done.size() < kDoneCap); });
+      cv.wait(lk, [&] {
+        return quitting || fullReq.has || (!wanted.empty() && done.size() < kDoneCap) || (warmer && warmPos < warmList.size());
+      });
       if (quitting) return;
       if (fullReq.has) {
         fr = fullReq;
         fullReq.has = false;
         full = true;
-      } else {
+      } else if (!wanted.empty() && done.size() < kDoneCap) {
         j = std::move(wanted.front());
         wanted.pop_front();
         pending.insert(j.id);
+      } else {
+        j = warmList[warmPos++];
+        warm = true;
       }
+    }
+    if (warm) {
+      std::string cp = cachePath(j);
+      struct stat st;
+      if (stat(cp.c_str(), &st) != 0) {
+        Res w;
+        if (decodeFile(j.path, true, 0, 0, w)) writeCache(cp, w);
+      }
+      continue;
     }
     Res r;
     if (full) {
@@ -574,7 +640,7 @@ static void worker() {
     } else {
       r.id = j.id;
       double d0 = nowMs();
-      decodeFile(j.path, true, 0, 0, r);
+      decodeThumb(j, r);
       int64_t us = (int64_t) ((nowMs() - d0) * 1000);
       decN++; decUs += us;
       int64_t m = decMaxUs.load();
@@ -750,7 +816,7 @@ static void publishWanted() {
     for (int i : wantIdx) {
       const Img& m = imgs[i];
       if (tex.count(m.id) || failed.count(m.id) || pending.count(m.id)) continue;
-      q.push_back(Job{m.id, m.path});
+      q.push_back(Job{m.id, m.path, m.mt});
     }
     wanted = std::move(q);
     if (!wanted.empty()) cv.notify_all();
@@ -826,6 +892,14 @@ static void applyScan() {
   imgs = std::move(r.imgs);
   folders = std::move(r.folders);
   logf("scan done: %zu images, %zu folders", imgs.size(), folders.size());
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    warmList.clear();
+    warmList.reserve(imgs.size());
+    for (const Img& m : imgs) warmList.push_back(Job{m.id, m.path, m.mt});
+    warmPos = 0;
+  }
+  cv.notify_all();
   clearNames();
   scanned = true;
   dirty = true;
@@ -883,7 +957,8 @@ static void drawGrid() {
     if (r < 0 || r >= rows) return;
     for (int c = 0; c < cols; c++) { int i = r * cols + c; if (i < n) wantImg(items[i]); }
   };
-  for (int k = 1; k <= 4; k++) pre(scrollDir > 0 ? r1 + k : r0 - k);
+  int ahead = 4 + (int) std::min(16.f, fling ? fabsf(vel) / pitch * 0.4f : 0.f);   // look ahead ~0.4 s at fling speed
+  for (int k = 1; k <= ahead; k++) pre(scrollDir > 0 ? r1 + k : r0 - k);
   for (int k = 1; k <= 2; k++) pre(scrollDir > 0 ? r0 - k : r1 + k);
 }
 
@@ -1042,7 +1117,7 @@ static void frame(int64_t vsyncNs) {
       stN++;
       if (raw < stMin) stMin = raw;
       if (raw > stWorst) stWorst = raw;
-      if (stMin < 1e8 && raw > stMin * 1.5) {
+      if (stMin < 1e8 && raw > stMin * 1.5 && (touching || fling)) {
         stDrops++;
         if (dropLines++ < 3)
           logf("DROP %.1fms | prev frame: drain %.1f draw %.1f pub %.1f swap %.1f | v%d fl%d touch%d", raw, pDrain, pDraw, pPub, pSwap,
@@ -1103,8 +1178,11 @@ extern "C" void android_main(android_app* a) {
   int dens = AConfiguration_getDensity(a->config);
   if (dens > 0 && dens < 1000) dp = dens / 160.f;
 
+  cacheDir = std::string(a->activity->internalDataPath ? a->activity->internalDataPath : "/data/local/tmp") + "/t";
+  mkdir(cacheDir.c_str(), 0755);
+
   std::vector<std::thread> ws;
-  for (int i = 0; i < kWorkers; i++) ws.emplace_back(worker);
+  for (int i = 0; i < kWorkers; i++) ws.emplace_back(worker, i);
 
   permitted = hasPerm();
   needScan = permitted;
