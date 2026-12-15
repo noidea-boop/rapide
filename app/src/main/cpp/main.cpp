@@ -247,7 +247,7 @@ static void startScan() {
       scanReady = true;
       scanning = false;
     }
-    ALooper_wakeUp(mainLooper);
+    ALooper_wake(mainLooper);
   }).detach();
 }
 
@@ -462,7 +462,7 @@ static void worker() {
       std::lock_guard<std::mutex> lk(mu);
       done.push_back(std::move(r));
     }
-    ALooper_wakeUp(mainLooper);
+    ALooper_wake(mainLooper);
   }
 }
 

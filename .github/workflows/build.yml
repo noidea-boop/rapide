@@ -30,39 +30,11 @@ jobs:
           gradle-version: '8.9'
 
       - name: NDK and CMake
-        run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;26.3.11579264" "cmake;3.22.1" 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
+        run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;26.3.11579264" "cmake;3.22.1"
 
       - name: Build
         working-directory: ${{ env.PROJ }}
-        run: gradle --no-daemon --stacktrace assembleRelease 2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
-
-      - name: Extract errors
-        if: always()
-        run: |
-          touch build.log
-          grep -nE "error:|error |FAILED|What went wrong|Execution failed|undefined reference|fatal" -A 6 build.log | head -150 > errors.txt || true
-          [ -s errors.txt ] || echo "no error lines found, see build.log" > errors.txt
-
-      - name: Upload logs (artifact)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: |
-            build.log
-            errors.txt
-
-      - name: Publish logs to Releases (plain text, easy to open on phone)
-        if: always()
-        continue-on-error: true
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: build-log
-          name: Latest build log
-          prerelease: true
-          files: |
-            build.log
-            errors.txt
+        run: gradle --no-daemon assembleRelease
 
       - uses: actions/upload-artifact@v4
         with:
