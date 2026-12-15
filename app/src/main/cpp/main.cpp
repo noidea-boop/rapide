@@ -97,7 +97,6 @@ static int view = LIST, curFolder, viewPos, scrollDir = 1;
 static float listScroll, gridScroll, vel;
 static bool fling, touching, vsyncPosted;
 static int64_t lastVs;   // vsync time of the previous drawn frame (ns)
-static double flingT;
 static int curW, curH, cols = 3;
 static float gap = 2, cellSz = 100, pitch = 102, rowH = 160, gx0;   // all whole pixels: see metrics()
 
@@ -759,21 +758,74 @@ static bool goBack() {
 // ------------------------------------------------------------------ input
 static float tx0, ty0, tly;
 static bool moved;
-static const int NS = 16;   // recent touch samples for fling velocity
+// Velocity tracking the way Android does it (VelocityTracker, default LSQ2 strategy): fit a parabola
+// y(t) = c0 + c1*t + c2*t^2 to the touch samples of the last 100 ms (t = 0 at the newest sample) and take
+// c1, the slope at the newest sample, as the finger speed. A plain average over 100 ms reads too low for a
+// flick that is still speeding up when the finger lifts, which made every fling too weak.
+static const int NS = 24;
 static float sY[NS];
 static double sT[NS];
 static int sC;
-static void pushS(float y, double t) { sY[sC % NS] = y; sT[sC % NS] = t; sC++; }
+static void pushS(float y, double t) {
+  if (sC > 0 && t - sT[(sC - 1) % NS] > 0.04) sC = 0;   // finger was still for 40 ms: forget the old samples (as Android does)
+  sY[sC % NS] = y; sT[sC % NS] = t; sC++;
+}
 static float calcVel() {
   if (sC < 2) return 0;
-  int last = (sC - 1) % NS, k = last, n = std::min(sC, NS);
-  for (int i = 1; i < n; i++) {
-    int j = (sC - 1 - i) % NS;
-    if (sT[last] - sT[j] > 0.1) break;
-    k = j;
+  const int newest = (sC - 1) % NS;
+  double tt[NS], yy[NS];
+  int m = 0;
+  for (int k = 0; k < std::min(sC, NS); k++) {
+    int j = (sC - 1 - k) % NS;
+    double age = sT[newest] - sT[j];
+    if (age > 0.1) break;
+    tt[m] = -age; yy[m] = sY[j]; m++;
   }
-  double dt = sT[last] - sT[k];
-  return dt > 0.005 ? -(float) ((sY[last] - sY[k]) / dt) : 0.f;
+  if (m < 2) return 0;
+  const int n = std::min(3, m);   // unknowns: 3 for a parabola, 2 (a line) when there are only 2 samples
+  double A[3][4] = {};            // normal equations of the least-squares fit, augmented column last
+  for (int i = 0; i < m; i++) {
+    double pw[5] = {1, tt[i], tt[i] * tt[i], tt[i] * tt[i] * tt[i], tt[i] * tt[i] * tt[i] * tt[i]};
+    for (int r = 0; r < n; r++) {
+      for (int c = 0; c < n; c++) A[r][c] += pw[r + c];
+      A[r][n] += pw[r] * yy[i];
+    }
+  }
+  for (int c = 0; c < n; c++) {   // Gaussian elimination with partial pivoting
+    int piv = c;
+    for (int r = c + 1; r < n; r++) if (fabs(A[r][c]) > fabs(A[piv][c])) piv = r;
+    if (fabs(A[piv][c]) < 1e-12) return 0;
+    for (int k = 0; k <= n; k++) std::swap(A[c][k], A[piv][k]);
+    for (int r = c + 1; r < n; r++) {
+      double f = A[r][c] / A[c][c];
+      for (int k = c; k <= n; k++) A[r][k] -= f * A[c][k];
+    }
+  }
+  double x[3] = {0, 0, 0};
+  for (int r = n - 1; r >= 0; r--) {
+    double v = A[r][n];
+    for (int c = r + 1; c < n; c++) v -= A[r][c] * x[c];
+    x[r] = v / A[r][r];
+  }
+  return -(float) x[1];   // scroll runs opposite to the finger; px per second
+}
+
+// Fling physics of Android's OverScroller (what RecyclerView and Compose lists use). The distance grows
+// much faster than linearly with the release speed, so a hard flick travels far and a gentle one stops soon.
+// total distance = friction*coeff * exp(k/(k-1) * ln(0.35*v / (friction*coeff))), k = ln(0.78)/ln(0.9);
+// position over time: dist * (1 - (1 - t/T)^k); velocity: v * (1 - t/T)^(k-1).
+static const float kDecel = logf(0.78f) / logf(0.9f);   // 2.358
+static float flingS0, flingV0, flingDur, flingDist;
+static int64_t flingT0;
+static void startFling(float v, int64_t upNs) {
+  const float coeff = 0.015f * 9.80665f * 39.37f * 160.f * dp * 0.84f;   // 0.015 = ViewConfiguration friction, scaled to the screen density
+  const float ref = coeff / 0.35f;
+  flingDur = kDecel * 0.35f * powf(fabsf(v) / ref, 1.f / (kDecel - 1.f));
+  flingDist = v * flingDur / kDecel;
+  flingV0 = v;
+  flingS0 = (view == LIST) ? listScroll : gridScroll;
+  flingT0 = upNs;
+  fling = true;
 }
 
 static void copyLog();
@@ -833,8 +885,10 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       else if (!moved) { if (!sideTouch) tap(x, y); }
       else if (view == VIEW) { if (!sideTouch) swipe(x, y); }
       else {
+        pushS(y, t);   // the lift-off sample counts too: if the finger rested for 40 ms before lifting there is no fling
         vel = std::min(std::max(calcVel(), -8000.f * dp), 8000.f * dp);
-        if (sC > 0 && t - sT[(sC - 1) % NS] < 0.08 && fabsf(vel) > 150.f) { fling = true; flingT = nowMs(); }
+        if (fabsf(vel) >= 50 * dp) startFling(vel, AMotionEvent_getEventTime(e));
+        else vel = 0;
       }
     }
     dirty = true;
@@ -1035,7 +1089,7 @@ static void drawGrid() {
     if (r < 0 || r >= rows) return;
     for (int c = 0; c < cols; c++) { int i = r * cols + c; if (i < n) wantImg(items[i]); }
   };
-  int ahead = 4 + (int) std::min(16.f, fling ? fabsf(vel) / pitch * 0.4f : 0.f);   // look ahead ~0.4 s at fling speed
+  int ahead = 4 + (int) std::min(24.f, fling ? fabsf(vel) / pitch * 0.4f : 0.f);   // look ahead ~0.4 s at fling speed
   for (int k = 1; k <= ahead; k++) pre(scrollDir > 0 ? r1 + k : r0 - k);
   for (int k = 1; k <= 2; k++) pre(scrollDir > 0 ? r0 - k : r1 + k);
 }
@@ -1181,14 +1235,14 @@ static void frame(int64_t vsyncNs) {
   double pb = nowMs();
 
   if (fling) {
-    double now = nowMs();
-    double gap = lastVs ? (vsyncNs - lastVs) / 1e9 : 0;   // exact vsync-to-vsync time: no wake-up jitter
-    float dt = (float) ((gap > 0 && gap < 0.034) ? gap : 1.0 / 60);
-    flingT = now;
-    float want = vel * dt;
+    float t = std::max(0.f, (float) ((vsyncNs - flingT0) / 1e9));   // time since lift-off, on the vsync clock
+    bool end = t >= flingDur;
+    float f = end ? 1.f : 1.f - powf(1.f - t / flingDur, kDecel);
+    float cur = (view == LIST) ? listScroll : gridScroll;
+    float want = flingS0 + flingDist * f - cur;
     float got = scrollBy(want);
-    vel *= expf(-2.5f * dt);
-    if (fabsf(vel) < 30.f || fabsf(got) < fabsf(want) * 0.5f) fling = false;
+    vel = end ? 0.f : flingV0 * powf(1.f - t / flingDur, kDecel - 1.f);   // current speed: the prefetch looks ahead with it
+    if (end || fabsf(got - want) > 0.5f) { fling = false; vel = 0; }       // finished, or hit the top/bottom
     dirty = true;
   }
   if (!dirty) return;
