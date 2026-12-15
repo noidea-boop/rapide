@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
+#include <cstring>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -109,6 +111,25 @@ static std::unordered_map<int, TextTex> names;
 static TextTex statsT, msgT;
 static std::string msgS;
 static std::vector<int> wantIdx;
+
+// diagnostics (tap the stats overlay to copy the log to the clipboard)
+static std::deque<std::string> logQ;   // main thread only
+static std::atomic<int64_t> decN{0}, decUs{0}, decMaxUs{0}, upN{0}, upUs{0};
+static double pDrain, pDraw, pPub, pSwap;     // phase times of the previous frame (ms)
+static double latSum, latMax, evMs, statsLast, copiedUntil, panelHz = 60;
+static int latN, dropLines;
+static bool ignoreTouch;
+
+static void logf(const char* fmt, ...) {
+  char b[220];
+  int n = snprintf(b, sizeof b, "%6.1fs ", (nowMs() - tStart) / 1000.0);
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(b + n, sizeof b - n, fmt, ap);
+  va_end(ap);
+  logQ.push_back(b);
+  if (logQ.size() > 90) logQ.pop_front();
+}
 
 // ------------------------------------------------------------------ utf
 static std::string toUtf8(const jchar* s, int n) {
@@ -415,10 +436,13 @@ static void uploader() {
     }
     cv.notify_all();   // workers may be waiting for room in `done`
     if (!tr.empty()) { glDeleteTextures((GLsizei) tr.size(), tr.data()); tr.clear(); }
+    double u0 = nowMs();
+    size_t nb = batch.size();
     for (Res& r : batch) processUp(r, out);
     batch.clear();
     if (!out.empty()) {
       glFinish();      // contents must be visible to the main context before it draws them
+      upN += (int64_t) nb; upUs += (int64_t) ((nowMs() - u0) * 1000);
       { std::lock_guard<std::mutex> lk(mu); for (auto& o : out) ready.push_back(o); }
       out.clear();
       ALooper_wake(mainLooper);
@@ -473,7 +497,8 @@ static void initWindow(ANativeWindow* w) {
     if (ctx2 != EGL_NO_CONTEXT && pb != EGL_NO_SURFACE) upT = std::thread(uploader);
     else upState = 2;
   }
-  ANativeWindow_setFrameRate(w, maxHz(), ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);   // ask for the high refresh rate
+  panelHz = maxHz();
+  ANativeWindow_setFrameRate(w, (float) panelHz, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);   // ask for the high refresh rate
   surf = eglCreateWindowSurface(dpy, cfg, w, nullptr);
   eglMakeCurrent(dpy, surf, surf, ctx);
   eglSwapInterval(dpy, 1);
@@ -548,7 +573,12 @@ static void worker() {
       decodeFile(fr.path, false, fr.w, fr.h, r);
     } else {
       r.id = j.id;
+      double d0 = nowMs();
       decodeFile(j.path, true, 0, 0, r);
+      int64_t us = (int64_t) ((nowMs() - d0) * 1000);
+      decN++; decUs += us;
+      int64_t m = decMaxUs.load();
+      while (us > m && !decMaxUs.compare_exchange_weak(m, us)) {}
     }
     {
       std::lock_guard<std::mutex> lk(mu);
@@ -630,7 +660,10 @@ static float calcVel() {
   return dt > 0.005 ? -(float) ((sY[last] - sY[k]) / dt) : 0.f;
 }
 
+static void copyLog();
+
 static void tap(float x, float y) {
+  if (kStats && statsT.t && x < statsT.w + 8.f * dp && y < statsT.h + 4.f * dp) { copyLog(); return; }
   if (view == LIST) {
     int r = (int) floorf((y + listScroll) / rowH);
     if (r >= 0 && r < (int) folders.size()) { curFolder = r; view = GRID; gridScroll = 0; }
@@ -663,16 +696,22 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     double t = AMotionEvent_getEventTime(e) / 1e9;
     if (action == AMOTION_EVENT_ACTION_DOWN) {
       tx0 = x; ty0 = y; tly = y; vel = 0; moved = false; fling = false; touching = true; lastVs = 0; sC = 0; pushS(y, t);
+      float ed = 24 * dp;   // system gesture zones (back / home): never treat those touches as ours
+      ignoreTouch = x < ed || x > curW - ed || y > curH - 32 * dp;
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
       if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) moved = true;
-      if (moved && view != VIEW) {
+      if (moved && view != VIEW && !ignoreTouch) {
         scrollBy(-(y - tly));
       }
+      evMs = AMotionEvent_getEventTime(e) / 1e6;
       tly = y;
       pushS(y, t);
-    } else if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL) {
+    } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
+      touching = false;   // the system took the gesture (back/home swipe): do nothing
+    } else if (action == AMOTION_EVENT_ACTION_UP) {
       touching = false;
-      if (!moved) tap(x, y);
+      if (ignoreTouch) {}
+      else if (!moved) tap(x, y);
       else if (view == VIEW) swipe(x, y);
       else {
         vel = calcVel();
@@ -786,6 +825,7 @@ static void applyScan() {
   }
   imgs = std::move(r.imgs);
   folders = std::move(r.folders);
+  logf("scan done: %zu images, %zu folders", imgs.size(), folders.size());
   clearNames();
   scanned = true;
   dirty = true;
@@ -879,16 +919,82 @@ static void drawMsg(const char* s) {
 static int stN, stDrops, shN, shDrops;
 static double stWorst, shWorst, stMin = 1e9, shMin;
 
+static bool setClipboard(const std::string& text) {
+  bool ok = false;
+  env->PushLocalFrame(32);
+  std::u16string u = toUtf16(text);
+  jstring js = env->NewString((const jchar*) u.data(), (jsize) u.size());
+  jclass ac = env->GetObjectClass(act);
+  jobject cm = env->CallObjectMethod(act, env->GetMethodID(ac, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"),
+                                     env->NewStringUTF("clipboard"));
+  if (!env->ExceptionCheck() && cm) {
+    jclass cdc = env->FindClass("android/content/ClipData");
+    jobject clip = env->CallStaticObjectMethod(cdc,
+        env->GetStaticMethodID(cdc, "newPlainText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;"),
+        env->NewStringUTF("log"), js);
+    if (!env->ExceptionCheck() && clip) {
+      jclass cmc = env->FindClass("android/content/ClipboardManager");
+      env->CallVoidMethod(cm, env->GetMethodID(cmc, "setPrimaryClip", "(Landroid/content/ClipData;)V"), clip);
+      ok = !env->ExceptionCheck();
+    }
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->PopLocalFrame(nullptr);
+  return ok;
+}
+
+static std::string buildMeta() {
+  char b[200];
+  std::string model = "?";
+  env->PushLocalFrame(16);
+  jclass bc = env->FindClass("android/os/Build");
+  if (bc) {
+    jstring js = (jstring) env->GetStaticObjectField(bc, env->GetStaticFieldID(bc, "MODEL", "Ljava/lang/String;"));
+    if (js) {
+      const jchar* ch = env->GetStringChars(js, nullptr);
+      model = toUtf8(ch, env->GetStringLength(js));
+      env->ReleaseStringChars(js, ch);
+    }
+  }
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->PopLocalFrame(nullptr);
+  snprintf(b, sizeof b, "brute-gallery log | %s | sdk %d | %dx%d dp%.2f | panel %.0fHz | cols %d | upState %d | workers %d | thumb %d",
+           model.c_str(), app->activity->sdkVersion, curW, curH, dp, panelHz, cols, (int) upState, kWorkers, kThumb);
+  return b;
+}
+
+static void copyLog() {
+  std::string t = buildMeta() + "\n";
+  for (auto& l : logQ) { t += l; t += '\n'; }
+  bool ok = setClipboard(t);
+  logf(ok ? "log copied to clipboard" : "clipboard FAILED");
+  copiedUntil = nowMs() + 2500;
+  statsLast = 0;
+  dirty = true;
+}
+
 static void drawStats() {
-  static double last;
   double now = nowMs();
-  if (now - last > 1000) {
-    last = now;
-    char b[96];
+  if (now - statsLast > 1000) {
+    statsLast = now;
+    char b[160];
     shN = stN; shWorst = stWorst; shDrops = stDrops; shMin = stMin < 1e8 ? stMin : 0;
     stN = stDrops = 0; stWorst = 0; stMin = 1e9;
     snprintf(b, sizeof b, "1st %.0f | cpu %.1f | tex %d | %dfps min %.1f worst %.1f drops %d",
              firstThumb, cpuAvg, (int) tex.size(), shN, shMin, shWorst, shDrops);
+    if (shN >= 5) {
+      int64_t dn = decN.exchange(0), du = decUs.exchange(0), dm = decMaxUs.exchange(0), un = upN.exchange(0), uu = upUs.exchange(0);
+      size_t pend = 0, dq = 0;
+      {
+        std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+        if (lk.owns_lock()) { pend = pending.size(); dq = done.size(); }
+      }
+      logf("fps%d min%.1f worst%.1f drops%d | tex%d pend%zu doneQ%zu | dec n%lld avg%.1f max%.1f ms | up n%lld avg%.1f ms | lat avg%.1f max%.1f ms | v%d fl%d",
+           shN, shMin, shWorst, shDrops, (int) tex.size(), pend, dq, (long long) dn, dn ? du / 1000.0 / dn : 0.0, dm / 1000.0,
+           (long long) un, un ? uu / 1000.0 / un : 0.0, latN ? latSum / latN : 0.0, latMax, view, (int) fling);
+      latSum = latMax = 0; latN = 0; dropLines = 0;
+    }
+    if (copiedUntil > now) { size_t l = strlen(b); snprintf(b + l, sizeof b - l, "  [LOG COPIED]"); }
     freeText(statsT);
     statsT = makeText(b, 12 * dp);
   }
@@ -908,10 +1014,12 @@ static void frame(int64_t vsyncNs) {
   if (w != curW || h != curH) { curW = w; curH = h; dirty = true; }
   metrics();
 
+  double pa = nowMs();
   if (permitted && needScan) { needScan = false; startScan(); }
   applyScan();
   if (drain()) dirty = true;
   if (view != LIST && curFolder >= (int) folders.size()) view = LIST;
+  double pb = nowMs();
 
   if (fling) {
     double now = nowMs();
@@ -934,9 +1042,15 @@ static void frame(int64_t vsyncNs) {
       stN++;
       if (raw < stMin) stMin = raw;
       if (raw > stWorst) stWorst = raw;
-      if (stMin < 1e8 && raw > stMin * 1.5) stDrops++;
+      if (stMin < 1e8 && raw > stMin * 1.5) {
+        stDrops++;
+        if (dropLines++ < 3)
+          logf("DROP %.1fms | prev frame: drain %.1f draw %.1f pub %.1f swap %.1f | v%d fl%d touch%d", raw, pDrain, pDraw, pPub, pSwap,
+               view, (int) fling, (int) touching);
+      }
     }
   }
+  if (touching && moved) { double l = t0 - evMs; if (l >= 0 && l < 200) { latSum += l; latN++; if (l > latMax) latMax = l; } }
   if (view != VIEW) scrollBy(0);   // clamp (also after rotation / rescan)
 
   glViewport(0, 0, curW, curH);
@@ -950,11 +1064,15 @@ static void frame(int64_t vsyncNs) {
   else if (view == LIST) drawList();
   else if (view == GRID) drawGrid();
   else drawView();
+  double pc = nowMs();
   publishWanted();
+  double pd = nowMs();
 
   cpuAvg = cpuAvg * 0.9 + (nowMs() - t0) * 0.1;
   if (kStats) drawStats();
+  double pe = nowMs();
   eglSwapBuffers(dpy, surf);
+  pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pSwap = nowMs() - pe;
   if (touching || fling) dirty = true;   // keep frames continuous while dragging/flinging
 }
 
