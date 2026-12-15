@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <condition_variable>
 #include <deque>
@@ -56,7 +57,8 @@ struct ScanRes { std::vector<Img> imgs; std::vector<Folder> folders; };
 struct Job { int64_t id = 0; std::string path; int64_t mt = 0; };
 struct Res { int64_t id = 0; int w = 0, h = 0; bool full = false; std::vector<uint8_t> px; };
 struct Rdy { int64_t id; GLuint t; int w, h; bool full; };   // uploaded texture, handed back to main   // w == 0 -> failed
-struct FullReq { bool has = false; int64_t id = 0; std::string path; int w = 0, h = 0; };
+struct FullReq { int64_t id = 0; std::string path; int w = 0, h = 0; };
+struct FTex { GLuint t; int w, h, pos; };   // screen-sized decode of one photo, pos = index in its folder
 struct Tex { GLuint t; int w, h; uint32_t use; };
 struct TextTex { GLuint t = 0; int w = 0, h = 0; };
 
@@ -83,7 +85,8 @@ static std::deque<Res> done;                  // decoded, waiting for the upload
 static std::vector<Rdy> ready;                // uploaded, waiting for main to adopt
 static std::vector<GLuint> trash;             // textures main wants deleted (by upload thread)
 static std::condition_variable cvUp;
-static FullReq fullReq;
+static std::deque<FullReq> fullQ;                // screen-sized decodes wanted by the viewer: current first, then neighbours
+static std::unordered_set<int64_t> fullPending;
 static bool quitting, scanning, scanReady;
 static ScanRes scanRes;
 
@@ -105,10 +108,13 @@ static EGLSurface pb = EGL_NO_SURFACE;
 static std::atomic<int> upState{0};   // upload thread: 0 starting, 1 ok, 2 failed (main uploads inline)
 static std::thread upT;
 static EGLConfig cfg;
-static GLuint prog, grayTex, fullTex;
+static GLuint prog, grayTex;
 static GLint uRect, uUV, uScr;
-static int64_t fullId;
-static int fullW, fullH;
+static std::unordered_map<int64_t, FTex> fulls;      // main thread only
+static std::unordered_map<int64_t, int> fullPos;
+static double fullReqT;
+static int viewDir = 1;
+static std::atomic<int64_t> fdN{0}, fdUs{0}, fdMaxUs{0};
 static uint32_t frameNo;
 static std::unordered_map<int64_t, Tex> tex;
 static std::unordered_set<int64_t> failed;
@@ -607,12 +613,13 @@ static void worker(int idx) {
     {
       std::unique_lock<std::mutex> lk(mu);
       cv.wait(lk, [&] {
-        return quitting || fullReq.has || (!wanted.empty() && done.size() < kDoneCap) || (warmer && warmPos < warmList.size());
+        return quitting || !fullQ.empty() || (!wanted.empty() && done.size() < kDoneCap) || (warmer && warmPos < warmList.size());
       });
       if (quitting) return;
-      if (fullReq.has) {
-        fr = fullReq;
-        fullReq.has = false;
+      if (!fullQ.empty()) {
+        fr = std::move(fullQ.front());
+        fullQ.pop_front();
+        fullPending.insert(fr.id);
         full = true;
       } else if (!wanted.empty() && done.size() < kDoneCap) {
         j = std::move(wanted.front());
@@ -636,7 +643,12 @@ static void worker(int idx) {
     if (full) {
       r.id = fr.id;
       r.full = true;
+      double d0 = nowMs();
       decodeFile(fr.path, false, fr.w, fr.h, r);
+      int64_t us = (int64_t) ((nowMs() - d0) * 1000);
+      fdN++; fdUs += us;
+      int64_t m = fdMaxUs.load();
+      while (us > m && !fdMaxUs.compare_exchange_weak(m, us)) {}
     } else {
       r.id = j.id;
       double d0 = nowMs();
@@ -686,22 +698,42 @@ static float scrollBy(float d) {
 
 static int64_t viewId() { return imgs[folders[curFolder].items[viewPos]].id; }
 
+// Ask for the current photo and its neighbours at screen size (current first, then the swipe direction).
 static void requestFull() {
-  const Img& m = imgs[folders[curFolder].items[viewPos]];
+  const auto& items = folders[curFolder].items;
+  const int n = (int) items.size();
+  static const int order[5] = {0, 1, -1, 2, -2};
+  std::deque<FullReq> q;
+  int64_t cur = viewId();
+  bool curReady = fulls.count(cur) > 0;
   {
     std::lock_guard<std::mutex> lk(mu);
-    fullReq.has = true;
-    fullReq.id = m.id;
-    fullReq.path = m.path;
-    fullReq.w = curW;
-    fullReq.h = curH;
+    for (int k = 0; k < 5; k++) {
+      int pos = viewPos + order[k] * viewDir;
+      if (pos < 0 || pos >= n) continue;
+      const Img& m = imgs[items[pos]];
+      fullPos[m.id] = pos;
+      if (fulls.count(m.id) || fullPending.count(m.id)) continue;
+      q.push_back(FullReq{m.id, m.path, curW, curH});
+    }
+    fullQ = std::move(q);
   }
-  cv.notify_one();
+  if (curReady) logf("viewer: current already decoded (instant)");
+  else fullReqT = nowMs();
+  cv.notify_all();
   dirty = true;
 }
 
+static void clearFulls() {
+  for (auto& kv : fulls) trashTex(kv.second.t);
+  fulls.clear();
+  fullPos.clear();
+  std::lock_guard<std::mutex> lk(mu);
+  fullQ.clear();
+}
+
 static bool goBack() {
-  if (view == VIEW) { view = GRID; fullId = 0; dirty = true; return true; }
+  if (view == VIEW) { view = GRID; clearFulls(); dirty = true; return true; }
   if (view == GRID) { view = LIST; needScan = true; dirty = true; return true; }
   return false;
 }
@@ -739,7 +771,7 @@ static void tap(float x, float y) {
     if (c < cols && r >= 0 && i < (int) folders[curFolder].items.size()) {
       viewPos = i;
       view = VIEW;
-      fullId = 0;
+      viewDir = 1;
       requestFull();
     }
   }
@@ -750,7 +782,7 @@ static void swipe(float x, float y) {
   if (fabsf(dx) > curW * 0.12f && fabsf(dx) > fabsf(dy)) {
     int n = (int) folders[curFolder].items.size();
     int np = viewPos + (dx < 0 ? 1 : -1);
-    if (np >= 0 && np < n) { viewPos = np; fullId = 0; requestFull(); }
+    if (np >= 0 && np < n) { viewPos = np; viewDir = dx < 0 ? 1 : -1; requestFull(); }
   }
 }
 
@@ -844,14 +876,24 @@ static bool drain() {
   }
   if (!rd.empty()) {
     std::lock_guard<std::mutex> lk(mu);
-    for (Rdy& o : rd) if (!o.full) pending.erase(o.id);
+    for (Rdy& o : rd) { if (o.full) fullPending.erase(o.id); else pending.erase(o.id); }
   }
   bool changed = false;
   for (Rdy& o : rd) {
     if (o.full) {
-      if (o.t && view == VIEW && curFolder < (int) folders.size() && o.id == viewId()) {
-        trashTex(fullTex);
-        fullTex = o.t; fullId = o.id; fullW = o.w; fullH = o.h;
+      auto pi = fullPos.find(o.id);
+      if (o.t && view == VIEW && curFolder < (int) folders.size() && pi != fullPos.end()) {
+        auto old = fulls.find(o.id);
+        if (old != fulls.end()) trashTex(old->second.t);
+        fulls[o.id] = FTex{o.t, o.w, o.h, pi->second};
+        if (o.id == viewId()) logf("viewer: sharp after %.0f ms", nowMs() - fullReqT);
+        while (fulls.size() > 5) {   // keep the 5 closest to the current photo
+          auto far = fulls.begin();
+          for (auto it = fulls.begin(); it != fulls.end(); ++it)
+            if (abs(it->second.pos - viewPos) > abs(far->second.pos - viewPos)) far = it;
+          trashTex(far->second.t);
+          fulls.erase(far);
+        }
         changed = true;
       } else {
         trashTex(o.t);
@@ -968,8 +1010,9 @@ static void drawView() {
   int64_t id = imgs[idx].id;
   GLuint t = 0;
   int w = 0, h = 0;
-  if (fullId == id) {
-    t = fullTex; w = fullW; h = fullH;
+  auto fi = fulls.find(id);
+  if (fi != fulls.end()) {
+    t = fi->second.t; w = fi->second.w; h = fi->second.h;
   } else {
     auto it = tex.find(id);
     if (it != tex.end()) { t = it->second.t; w = it->second.w; h = it->second.h; it->second.use = frameNo; }
@@ -1059,14 +1102,15 @@ static void drawStats() {
              firstThumb, cpuAvg, (int) tex.size(), shN, shMin, shWorst, shDrops);
     if (shN >= 5) {
       int64_t dn = decN.exchange(0), du = decUs.exchange(0), dm = decMaxUs.exchange(0), un = upN.exchange(0), uu = upUs.exchange(0);
+      int64_t fdn = fdN.exchange(0), fdu = fdUs.exchange(0), fdm = fdMaxUs.exchange(0);
       size_t pend = 0, dq = 0;
       {
         std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
         if (lk.owns_lock()) { pend = pending.size(); dq = done.size(); }
       }
-      logf("fps%d min%.1f worst%.1f drops%d | tex%d pend%zu doneQ%zu | dec n%lld avg%.1f max%.1f ms | up n%lld avg%.1f ms | lat avg%.1f max%.1f ms | v%d fl%d",
+      logf("fps%d min%.1f worst%.1f drops%d | tex%d pend%zu doneQ%zu | dec n%lld avg%.1f max%.1f ms | up n%lld avg%.1f ms | lat avg%.1f max%.1f ms | full n%lld avg%.0f max%.0f ms | v%d fl%d",
            shN, shMin, shWorst, shDrops, (int) tex.size(), pend, dq, (long long) dn, dn ? du / 1000.0 / dn : 0.0, dm / 1000.0,
-           (long long) un, un ? uu / 1000.0 / un : 0.0, latN ? latSum / latN : 0.0, latMax, view, (int) fling);
+           (long long) un, un ? uu / 1000.0 / un : 0.0, latN ? latSum / latN : 0.0, latMax, (long long) fdn, fdn ? fdu / 1000.0 / fdn : 0.0, fdm / 1000.0, view, (int) fling);
       latSum = latMax = 0; latN = 0; dropLines = 0;
     }
     if (copiedUntil > now) { size_t l = strlen(b); snprintf(b + l, sizeof b - l, "  [LOG COPIED]"); }
