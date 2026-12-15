@@ -13,4 +13,4 @@ target_compile_options(gallery PRIVATE -O3)
 # keep the glue's entry point; 16 KB page alignment for newer devices
 set_target_properties(gallery PROPERTIES
     LINK_FLAGS "-u ANativeActivity_onCreate -Wl,-z,max-page-size=16384")
-target_link_libraries(gallery glue android log EGL GLESv3 jnigraphics)
+target_link_libraries(gallery glue android nativewindow log EGL GLESv3 jnigraphics)
