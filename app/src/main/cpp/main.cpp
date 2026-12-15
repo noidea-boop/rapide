@@ -129,7 +129,7 @@ static std::atomic<int64_t> decN{0}, decUs{0}, decMaxUs{0}, upN{0}, upUs{0};
 static double pDrain, pDraw, pPub, pSwap;     // phase times of the previous frame (ms)
 static double latSum, latMax, evMs, statsLast, copiedUntil, panelHz = 60;
 static int latN, dropLines;
-static bool ignoreTouch, sideTouch;
+static bool ignoreTouch, sideTouch, caught;   // caught: this touch stopped a moving list, so it is a brake, not a tap
 
 static void logf(const char* fmt, ...) {
   char b[220];
@@ -713,52 +713,6 @@ static float scrollBy(float d) {
   return s - old;
 }
 
-
-// Rubber-band edges. `pull` is how far the finger has dragged past the end; the content shows only a
-// fraction of it that gets smaller the further you pull (the iOS curve: a stretched band resists more
-// and more). `ovX` is the stretch actually shown, + past the bottom, - past the top. When nothing holds
-// it, the stretch returns with a critically damped spring (fast, smooth, no wobble).
-static float pull, ovX, ovV;
-static bool springing, caught;   // caught: this touch stopped a moving list, so it is a brake, not a tap
-static const float kRubberC = 0.55f, kSpringW = 16.f;
-static float rubberMax() { return 0.6f * curH; }
-static float rubber(float p) {
-  float M = rubberMax(), a = fabsf(p);
-  return copysignf(M * (1.f - 1.f / (a * kRubberC / M + 1.f)), p);
-}
-static float unrubber(float o) {   // inverse: lets a finger catch a stretched list without a jump
-  float M = rubberMax(), u = std::min(fabsf(o) / M, 0.999f);
-  return copysignf(M * u / (kRubberC * (1.f - u)), o);
-}
-static float rubberGain(float p) {   // how much stretch one pixel of finger gives at this pull
-  return kRubberC / powf(1.f + fabsf(p) * kRubberC / rubberMax(), 2.f);
-}
-static void resetOver() { pull = ovX = ovV = 0; springing = false; }
-static float shownScroll() { return ((view == LIST) ? listScroll : gridScroll) + ovX; }
-
-// Finger drag: 1:1 inside the content, rubber band past the ends.
-static void dragBy(float d) {
-  if (pull != 0.f) {
-    float np = pull + d;
-    if ((pull > 0.f) != (np > 0.f)) { pull = 0; ovX = 0; d = np; }   // came back inside: the rest scrolls normally
-    else { pull = np; ovX = rubber(pull); return; }
-  }
-  // How far the drag goes past an end is computed from the target position, not as `d - (what scrollBy
-  // moved)`: that subtraction leaves a float residue (about 1e-6) in the middle of the list, which was
-  // mistaken for an overscroll and froze the content.
-  float mx = maxScroll(), tgt = ((view == LIST) ? listScroll : gridScroll) + d;
-  float ex = tgt < 0.f ? tgt : (tgt > mx ? tgt - mx : 0.f);
-  scrollBy(d);
-  if (ex != 0.f && mx > 0.f) { pull = ex; ovX = rubber(pull); }
-}
-
-static void stepSpring(float dt) {   // exact solution of a critically damped spring: no drift at any frame rate
-  float e = expf(-kSpringW * dt), c1 = ovV + kSpringW * ovX;
-  float nx = (ovX + c1 * dt) * e, nv = (ovV - kSpringW * c1 * dt) * e;
-  ovX = nx; ovV = nv;
-  if (fabsf(ovX) < 0.5f && fabsf(ovV) < 20.f) { ovX = ovV = 0; springing = false; }
-}
-
 static int64_t viewId() { return imgs[folders[curFolder].items[viewPos]].id; }
 
 // Ask for the current photo and its neighbours at screen size (current first, then the swipe direction).
@@ -796,7 +750,6 @@ static void clearFulls() {
 }
 
 static bool goBack() {
-  resetOver();
   if (view == VIEW) { view = GRID; clearFulls(); dirty = true; return true; }
   if (view == GRID) { view = LIST; needScan = true; dirty = true; return true; }
   return false;
@@ -880,10 +833,10 @@ static void copyLog();
 static void tap(float x, float y) {
   if (kStats && statsT.t && x < statsT.w + 8.f * dp && y < statsT.h + 4.f * dp) { copyLog(); return; }
   if (view == LIST) {
-    int r = (int) floorf((y + roundf(shownScroll())) / rowH);
-    if (r >= 0 && r < (int) folders.size()) { curFolder = r; view = GRID; gridScroll = 0; resetOver(); }
+    int r = (int) floorf((y + roundf(listScroll)) / rowH);
+    if (r >= 0 && r < (int) folders.size()) { curFolder = r; view = GRID; gridScroll = 0; }
   } else if (view == GRID && curFolder < (int) folders.size()) {
-    int c = (int) floorf((x - gx0) / pitch), r = (int) floorf((y + roundf(shownScroll())) / pitch);
+    int c = (int) floorf((x - gx0) / pitch), r = (int) floorf((y + roundf(gridScroll)) / pitch);
     int i = r * cols + c;
     if (c >= 0 && c < cols && r >= 0 && i < (int) folders[curFolder].items.size()) {
       viewPos = i;
@@ -911,16 +864,15 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     double t = AMotionEvent_getEventTime(e) / 1e9;
     if (action == AMOTION_EVENT_ACTION_DOWN) {
       tx0 = x; ty0 = y; tly = y; vel = 0; moved = false; touching = true;
-      caught = fling || springing;   // touching a moving list stops it, and that touch must not open a photo
-      fling = false;
-      if (springing) { pull = unrubber(ovX); ovV = 0; springing = false; }   // hold the stretch where it is lastVs = 0; sC = 0; pushS(y, t);
+      caught = fling;   // touching a moving list stops it, and that touch must not open a photo
+      fling = false; lastVs = 0; sC = 0; pushS(y, t);
       float ed = 24 * dp;   // system gesture zones (back / home)
       sideTouch = x < ed || x > curW - ed;   // side edge: no taps or photo swipes, but vertical scrolling still works
       ignoreTouch = y > curH - 32 * dp;      // bottom edge (home gesture): ignore completely
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
       if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) { moved = true; tly = ty0; }   // scroll from where the finger went down: the slop distance is not lost
       if (moved && view != VIEW && !ignoreTouch) {
-        dragBy(-(y - tly));
+        scrollBy(-(y - tly));
       }
       evMs = AMotionEvent_getEventTime(e) / 1e6;
       tly = y;
@@ -928,17 +880,10 @@ static int32_t onInput(android_app*, AInputEvent* e) {
         pushS(AMotionEvent_getHistoricalY(e, 0, h), AMotionEvent_getHistoricalEventTime(e, h) / 1e9);
       pushS(y, t);
     } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
-      touching = false;   // the system took the gesture (back/home swipe)
-      if (pull != 0.f || ovX != 0.f) { pull = 0; ovV = 0; springing = true; }
+      touching = false;   // the system took the gesture (back/home swipe): do nothing
     } else if (action == AMOTION_EVENT_ACTION_UP) {
       touching = false;
-      if (pull != 0.f || ovX != 0.f) {   // let go while stretched: spring back, no fling and no tap
-        pushS(y, t);
-        ovV = moved ? std::min(std::max(calcVel(), -8000.f * dp), 8000.f * dp) * rubberGain(pull) : 0.f;
-        pull = 0;
-        springing = true;
-      }
-      else if (ignoreTouch) {}
+      if (ignoreTouch) {}
       else if (!moved) { if (!sideTouch && !caught) tap(x, y); }
       else if (view == VIEW) { if (!sideTouch) swipe(x, y); }
       else {
@@ -1094,7 +1039,7 @@ static void drawCell(int idx, float x, float y, float s) {
 static void drawList() {
   int n = (int) folders.size();
   if (!n) return;
-  const float so = roundf(listScroll + ovX);
+  const float so = roundf(listScroll);
   int r0 = std::max(0, (int) floorf(so / rowH));
   int r1 = std::min(n - 1, (int) floorf((so + curH) / rowH));
   // A folder name is rendered to a texture through JNI (Paint, Bitmap, Canvas). Doing that for several
@@ -1131,7 +1076,7 @@ static void drawGrid() {
   int n = (int) items.size();
   int rows = (n + cols - 1) / cols;
   if (!rows) return;
-  const float so = roundf(gridScroll + ovX);   // one whole-pixel offset for the entire frame
+  const float so = roundf(gridScroll);   // one whole-pixel offset for the entire frame
   int r0 = std::max(0, (int) floorf(so / pitch));
   int r1 = std::min(rows - 1, (int) floorf((so + curH) / pitch));
   for (int r = r0; r <= r1; r++) {
@@ -1299,19 +1244,7 @@ static void frame(int64_t vsyncNs) {
     float want = flingS0 + flingDist * f - cur;
     float got = scrollBy(want);
     vel = end ? 0.f : flingV0 * powf(1.f - t / flingDur, kDecel - 1.f);   // current speed: the prefetch looks ahead with it
-    if (end || fabsf(got - want) > 0.5f) {                                  // finished, or hit the top/bottom
-      if (!end && maxScroll() > 0.f) {   // hit an end while moving: the speed squeezes into the edge, then it springs back
-        ovX = 0;
-        ovV = copysignf(std::min(fabsf(vel), 2500.f * dp), want);
-        springing = true;
-      }
-      fling = false; vel = 0;
-    }
-    dirty = true;
-  }
-  if (springing) {
-    float dt = lastVs ? (float) ((vsyncNs - lastVs) / 1e9) : 1.f / 60;
-    stepSpring(std::min(std::max(dt, 0.001f), 0.05f));
+    if (end || fabsf(got - want) > 0.5f) { fling = false; vel = 0; }       // finished, or hit the top/bottom
     dirty = true;
   }
   if (!dirty) return;
