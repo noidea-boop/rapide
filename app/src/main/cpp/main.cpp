@@ -9,6 +9,8 @@
 #include <jni.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/resource.h>
+#include <atomic>
 #include <time.h>
 #include <algorithm>
 #include <cmath>
@@ -31,9 +33,8 @@ static const bool   kStats    = true;  // overlay: first-thumb time, cpu ms/fram
 static const int    kThumb    = 256;   // thumbnail short side (px)
 static const int    kThumbMax = 1024;  // thumbnail long side cap (px)
 static const size_t kMaxTex   = 256;   // GPU thumbnail cache (textures)
-static const int    kWorkers  = 4;     // decode threads
+static const int    kWorkers  = 3;     // decode threads
 static const size_t kDoneCap  = 24;    // decoded-but-not-uploaded cap
-static const int    kUploads  = 8;     // max texture uploads per frame
 static const int    kWarm     = 12;    // folder list: pre-decode this many thumbs per visible folder
 
 static double nowMs() {
@@ -47,7 +48,8 @@ struct Img { int64_t id; std::string path; };
 struct Folder { std::string name; std::vector<int> items; };   // items: indexes into imgs
 struct ScanRes { std::vector<Img> imgs; std::vector<Folder> folders; };
 struct Job { int64_t id; std::string path; };
-struct Res { int64_t id = 0; int w = 0, h = 0; std::vector<uint8_t> px; };   // w == 0 -> failed
+struct Res { int64_t id = 0; int w = 0, h = 0; bool full = false; std::vector<uint8_t> px; };
+struct Rdy { int64_t id; GLuint t; int w, h; bool full; };   // uploaded texture, handed back to main   // w == 0 -> failed
 struct FullReq { bool has = false; int64_t id = 0; std::string path; int w = 0, h = 0; };
 struct Tex { GLuint t; int w, h; uint32_t use; };
 struct TextTex { GLuint t = 0; int w = 0, h = 0; };
@@ -68,10 +70,12 @@ static std::mutex mu;
 static std::condition_variable cv;
 static std::deque<Job> wanted;
 static std::unordered_set<int64_t> pending;   // picked up by a worker, not yet uploaded
-static std::vector<Res> done;
+static std::deque<Res> done;                  // decoded, waiting for the upload thread
+static std::vector<Rdy> ready;                // uploaded, waiting for main to adopt
+static std::vector<GLuint> trash;             // textures main wants deleted (by upload thread)
+static std::condition_variable cvUp;
 static FullReq fullReq;
-static Res fullRes;
-static bool fullHas, quitting, scanning, scanReady;
+static bool quitting, scanning, scanReady;
 static ScanRes scanRes;
 
 // view state
@@ -86,7 +90,10 @@ static float gap = 2, cellSz = 100, pitch = 102, rowH = 160;
 // GL state
 static EGLDisplay dpy = EGL_NO_DISPLAY;
 static EGLSurface surf = EGL_NO_SURFACE;
-static EGLContext ctx = EGL_NO_CONTEXT;
+static EGLContext ctx = EGL_NO_CONTEXT, ctx2 = EGL_NO_CONTEXT;
+static EGLSurface pb = EGL_NO_SURFACE;
+static std::atomic<int> upState{0};   // upload thread: 0 starting, 1 ok, 2 failed (main uploads inline)
+static std::thread upT;
 static EGLConfig cfg;
 static GLuint prog, grayTex, fullTex;
 static GLint uRect, uUV, uScr;
@@ -371,17 +378,67 @@ static void clearNames() {
   names.clear();
 }
 
+// ------------------------------------------------------------------ upload thread
+static void processUp(Res& r, std::vector<Rdy>& out) {
+  Rdy o{r.id, 0, r.w, r.h, r.full};
+  if (r.w > 0) o.t = upload(r, 0);
+  out.push_back(o);
+  std::vector<uint8_t>().swap(r.px);
+}
+
+static void trashTex(GLuint t) {
+  if (!t) return;
+  if (upState == 1) {
+    { std::lock_guard<std::mutex> lk(mu); trash.push_back(t); }
+    cvUp.notify_one();
+  } else {
+    glDeleteTextures(1, &t);
+  }
+}
+
+static void uploader() {
+  if (!eglMakeCurrent(dpy, pb, pb, ctx2)) { upState = 2; return; }
+  upState = 1;
+  std::vector<Res> batch;
+  std::vector<Rdy> out;
+  std::vector<GLuint> tr;
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cvUp.wait(lk, [] { return quitting || !done.empty() || !trash.empty(); });
+      if (quitting) return;
+      while (!done.empty() && batch.size() < 8) { batch.push_back(std::move(done.front())); done.pop_front(); }
+      tr.swap(trash);
+    }
+    cv.notify_all();   // workers may be waiting for room in `done`
+    if (!tr.empty()) { glDeleteTextures((GLsizei) tr.size(), tr.data()); tr.clear(); }
+    for (Res& r : batch) processUp(r, out);
+    batch.clear();
+    if (!out.empty()) {
+      glFinish();      // contents must be visible to the main context before it draws them
+      { std::lock_guard<std::mutex> lk(mu); for (auto& o : out) ready.push_back(o); }
+      out.clear();
+      ALooper_wake(mainLooper);
+    }
+  }
+}
+
 // ------------------------------------------------------------------ EGL
 static void initWindow(ANativeWindow* w) {
   if (dpy == EGL_NO_DISPLAY) {
     dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     eglInitialize(dpy, nullptr, nullptr);
-    const EGLint ca[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+    const EGLint ca[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
                          EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
     EGLint n = 0;
     eglChooseConfig(dpy, ca, &cfg, 1, &n);
     const EGLint xa[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
     ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xa);
+    ctx2 = eglCreateContext(dpy, cfg, ctx, xa);   // shared: textures uploaded off the main thread
+    const EGLint pa[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+    pb = eglCreatePbufferSurface(dpy, cfg, pa);
+    if (ctx2 != EGL_NO_CONTEXT && pb != EGL_NO_SURFACE) upT = std::thread(uploader);
+    else upState = 2;
   }
   surf = eglCreateWindowSurface(dpy, cfg, w, nullptr);
   eglMakeCurrent(dpy, surf, surf, ctx);
@@ -431,6 +488,7 @@ static bool decodeFile(const std::string& path, bool thumb, int maxW, int maxH, 
 }
 
 static void worker() {
+  setpriority(PRIO_PROCESS, gettid(), 10);   // never compete with the UI thread
   for (;;) {
     Job j;
     FullReq fr;
@@ -452,16 +510,17 @@ static void worker() {
     Res r;
     if (full) {
       r.id = fr.id;
+      r.full = true;
       decodeFile(fr.path, false, fr.w, fr.h, r);
-      std::lock_guard<std::mutex> lk(mu);
-      fullRes = std::move(r);
-      fullHas = true;
     } else {
       r.id = j.id;
       decodeFile(j.path, true, 0, 0, r);
-      std::lock_guard<std::mutex> lk(mu);
-      done.push_back(std::move(r));
     }
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (full) done.push_front(std::move(r)); else done.push_back(std::move(r));
+    }
+    cvUp.notify_one();
     ALooper_wake(mainLooper);
   }
 }
@@ -506,7 +565,6 @@ static void requestFull() {
     fullReq.path = m.path;
     fullReq.w = curW;
     fullReq.h = curH;
-    fullHas = false;
   }
   cv.notify_one();
   dirty = true;
@@ -520,8 +578,23 @@ static bool goBack() {
 
 // ------------------------------------------------------------------ input
 static float tx0, ty0, tly;
-static double tlt;
 static bool moved;
+static const int NS = 16;   // recent touch samples for fling velocity
+static float sY[NS];
+static double sT[NS];
+static int sC;
+static void pushS(float y, double t) { sY[sC % NS] = y; sT[sC % NS] = t; sC++; }
+static float calcVel() {
+  if (sC < 2) return 0;
+  int last = (sC - 1) % NS, k = last, n = std::min(sC, NS);
+  for (int i = 1; i < n; i++) {
+    int j = (sC - 1 - i) % NS;
+    if (sT[last] - sT[j] > 0.1) break;
+    k = j;
+  }
+  double dt = sT[last] - sT[k];
+  return dt > 0.005 ? -(float) ((sY[last] - sY[k]) / dt) : 0.f;
+}
 
 static void tap(float x, float y) {
   if (view == LIST) {
@@ -555,20 +628,21 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
     double t = AMotionEvent_getEventTime(e) / 1e9;
     if (action == AMOTION_EVENT_ACTION_DOWN) {
-      tx0 = x; ty0 = y; tly = y; tlt = t; vel = 0; moved = false; fling = false;
+      tx0 = x; ty0 = y; tly = y; vel = 0; moved = false; fling = false; sC = 0; pushS(y, t);
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
       if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) moved = true;
       if (moved && view != VIEW) {
-        float dy = y - tly;
-        double dt = t - tlt;
-        scrollBy(-dy);
-        if (dt > 0) vel = 0.6f * vel + 0.4f * (float) (-dy / dt);
+        scrollBy(-(y - tly));
       }
-      tly = y; tlt = t;
+      tly = y;
+      pushS(y, t);
     } else if (action == AMOTION_EVENT_ACTION_UP) {
       if (!moved) tap(x, y);
       else if (view == VIEW) swipe(x, y);
-      else if (t - tlt < 0.08 && fabsf(vel) > 150.f) { fling = true; flingT = nowMs(); }
+      else {
+        vel = calcVel();
+        if (sC > 0 && t - sT[(sC - 1) % NS] < 0.08 && fabsf(vel) > 150.f) { fling = true; flingT = nowMs(); }
+      }
     }
     dirty = true;
     return 1;
@@ -610,32 +684,45 @@ static void publishWanted() {
   wantIdx.clear();
 }
 
-// returns true if something was uploaded
+// adopt textures finished by the upload thread (no GL work on the main thread)
 static bool drain() {
-  std::vector<Res> batch;
-  Res fr;
-  bool gotFull = false, more = false;
+  std::vector<Rdy> rd;
+  bool more = false;
   {
     std::lock_guard<std::mutex> lk(mu);
-    size_t n = std::min(done.size(), (size_t) kUploads);
-    for (size_t i = 0; i < n; i++) {
-      pending.erase(done[i].id);
-      batch.push_back(std::move(done[i]));
-    }
-    done.erase(done.begin(), done.begin() + n);
-    more = !done.empty();
-    if (fullHas) { fr = std::move(fullRes); fullHas = false; gotFull = true; }
+    rd.swap(ready);
   }
-  if (!batch.empty()) cv.notify_all();
-
+  if (upState == 2) {   // fallback: shared context unavailable, upload inline
+    std::vector<Res> b;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      while (!done.empty() && b.size() < 4) { b.push_back(std::move(done.front())); done.pop_front(); }
+      more = !done.empty();
+    }
+    if (!b.empty()) cv.notify_all();
+    for (Res& r : b) processUp(r, rd);
+  }
+  if (!rd.empty()) {
+    std::lock_guard<std::mutex> lk(mu);
+    for (Rdy& o : rd) if (!o.full) pending.erase(o.id);
+  }
   bool changed = false;
-  for (Res& r : batch) {
-    if (!r.w) { failed.insert(r.id); continue; }
-    Tex& t = tex[r.id];
-    t.t = upload(r, t.t);
-    t.w = r.w;
-    t.h = r.h;
-    t.use = frameNo;
+  for (Rdy& o : rd) {
+    if (o.full) {
+      if (o.t && view == VIEW && curFolder < (int) folders.size() && o.id == viewId()) {
+        trashTex(fullTex);
+        fullTex = o.t; fullId = o.id; fullW = o.w; fullH = o.h;
+        changed = true;
+      } else {
+        trashTex(o.t);
+      }
+      continue;
+    }
+    if (!o.t) { failed.insert(o.id); continue; }
+    auto it = tex.find(o.id);
+    if (it != tex.end()) trashTex(it->second.t);
+    Tex& t = tex[o.id];
+    t.t = o.t; t.w = o.w; t.h = o.h; t.use = frameNo;
     if (!firstThumb) firstThumb = nowMs() - tStart;
     changed = true;
   }
@@ -645,16 +732,9 @@ static bool drain() {
     std::sort(v.begin(), v.end());
     size_t del = std::min(v.size(), tex.size() - kMaxTex + 32);
     for (size_t i = 0; i < del; i++) {
-      glDeleteTextures(1, &tex[v[i].second].t);
+      trashTex(tex[v[i].second].t);
       tex.erase(v[i].second);
     }
-  }
-  if (gotFull && fr.w && view == VIEW && curFolder < (int) folders.size() && fr.id == viewId()) {
-    fullTex = upload(fr, fullTex);
-    fullId = fr.id;
-    fullW = fr.w;
-    fullH = fr.h;
-    changed = true;
   }
   if (more) dirty = true;
   return changed;
@@ -698,8 +778,8 @@ static void drawList() {
     auto it = names.find(r);
     if (it == names.end()) it = names.emplace(r, makeText(folders[r].name, 18 * dp)).first;
     const TextTex& t = it->second;
-    float y = r * rowH - listScroll;
-    drawTex(t.t, 16 * dp, y + (rowH - t.h) * .5f, (float) t.w, (float) t.h);
+    float y = roundf(r * rowH - listScroll);
+    drawTex(t.t, roundf(16 * dp), roundf(y + (rowH - t.h) * .5f), (float) t.w, (float) t.h);
     drawTex(grayTex, 0, y + rowH - 1, (float) curW, 1);
   }
   glDisable(GL_BLEND);
@@ -720,7 +800,7 @@ static void drawGrid() {
     for (int c = 0; c < cols; c++) {
       int i = r * cols + c;
       if (i >= n) break;
-      drawCell(items[i], c * pitch, r * pitch - gridScroll, cellSz);
+      drawCell(items[i], roundf(c * pitch), roundf(r * pitch - gridScroll), roundf(cellSz));
       wantImg(items[i]);
     }
   }
@@ -764,7 +844,7 @@ static void drawMsg(const char* s) {
 static void drawStats() {
   static double last;
   double now = nowMs();
-  if (now - last > 500) {
+  if (now - last > 1000) {
     last = now;
     char b[96];
     snprintf(b, sizeof b, "1st thumb %.0f ms | cpu %.1f ms | tex %d", firstThumb, cpuAvg, (int) tex.size());
@@ -861,6 +941,8 @@ extern "C" void android_main(android_app* a) {
     quitting = true;
   }
   cv.notify_all();
+  cvUp.notify_all();
   for (auto& t : ws) t.join();
+  if (upT.joinable()) upT.join();
   _exit(0);   // all state is static: always start fresh next launch
 }
