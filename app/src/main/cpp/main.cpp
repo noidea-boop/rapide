@@ -816,7 +816,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       sideTouch = x < ed || x > curW - ed;   // side edge: no taps or photo swipes, but vertical scrolling still works
       ignoreTouch = y > curH - 32 * dp;      // bottom edge (home gesture): ignore completely
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
-      if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) moved = true;
+      if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) { moved = true; tly = ty0; }   // scroll from where the finger went down: the slop distance is not lost
       if (moved && view != VIEW && !ignoreTouch) {
         scrollBy(-(y - tly));
       }
@@ -1162,6 +1162,10 @@ static void drawStats() {
 
 static void frame(int64_t vsyncNs) {
   if (surf == EGL_NO_SURFACE) return;
+  // Touch events wait in the input queue until the looper gets to them, which can be right AFTER this
+  // vsync callback: the frame is then drawn from a finger position one frame old. Reading the queue
+  // here makes every frame use the newest finger position.
+  if (app->inputQueue) app->inputPollSource.process(app, &app->inputPollSource);
   double t0 = nowMs();
   EGLint w = 0, h = 0;
   eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
