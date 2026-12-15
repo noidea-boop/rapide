@@ -5,6 +5,7 @@
 #include <android/bitmap.h>
 #include <android/configuration.h>
 #include <android/native_window.h>
+#include <android/choreographer.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <jni.h>
@@ -83,7 +84,8 @@ static ScanRes scanRes;
 enum { LIST, GRID, VIEW };
 static int view = LIST, curFolder, viewPos, scrollDir = 1;
 static float listScroll, gridScroll, vel;
-static bool fling;
+static bool fling, touching, vsyncPosted;
+static int64_t lastVs;   // vsync time of the previous drawn frame (ns)
 static double flingT;
 static int curW, curH, cols = 3;
 static float gap = 2, cellSz = 100, pitch = 102, rowH = 160;
@@ -630,7 +632,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
     double t = AMotionEvent_getEventTime(e) / 1e9;
     if (action == AMOTION_EVENT_ACTION_DOWN) {
-      tx0 = x; ty0 = y; tly = y; vel = 0; moved = false; fling = false; sC = 0; pushS(y, t);
+      tx0 = x; ty0 = y; tly = y; vel = 0; moved = false; fling = false; touching = true; lastVs = 0; sC = 0; pushS(y, t);
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
       if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) moved = true;
       if (moved && view != VIEW) {
@@ -638,7 +640,8 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       }
       tly = y;
       pushS(y, t);
-    } else if (action == AMOTION_EVENT_ACTION_UP) {
+    } else if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL) {
+      touching = false;
       if (!moved) tap(x, y);
       else if (view == VIEW) swipe(x, y);
       else {
@@ -843,9 +846,8 @@ static void drawMsg(const char* s) {
   glDisable(GL_BLEND);
 }
 
-static double period = 1000.0 / 60, lastDraw;   // display period (ms), time of previous drawn frame
 static int stN, stDrops, shN, shDrops;
-static double stWorst, shWorst;
+static double stWorst, shWorst, stMin = 1e9, shMin;
 
 static void drawStats() {
   static double last;
@@ -853,10 +855,10 @@ static void drawStats() {
   if (now - last > 1000) {
     last = now;
     char b[96];
-    shN = stN; shWorst = stWorst; shDrops = stDrops;
-    stN = stDrops = 0; stWorst = 0;
-    snprintf(b, sizeof b, "1st %.0f | cpu %.1f | tex %d | %dfps worst %.0f drops %d",
-             firstThumb, cpuAvg, (int) tex.size(), shN, shWorst, shDrops);
+    shN = stN; shWorst = stWorst; shDrops = stDrops; shMin = stMin < 1e8 ? stMin : 0;
+    stN = stDrops = 0; stWorst = 0; stMin = 1e9;
+    snprintf(b, sizeof b, "1st %.0f | cpu %.1f | tex %d | %dfps min %.1f worst %.1f drops %d",
+             firstThumb, cpuAvg, (int) tex.size(), shN, shMin, shWorst, shDrops);
     freeText(statsT);
     statsT = makeText(b, 12 * dp);
   }
@@ -867,7 +869,7 @@ static void drawStats() {
   glDisable(GL_BLEND);
 }
 
-static void frame() {
+static void frame(int64_t vsyncNs) {
   if (surf == EGL_NO_SURFACE) return;
   double t0 = nowMs();
   EGLint w = 0, h = 0;
@@ -883,8 +885,8 @@ static void frame() {
 
   if (fling) {
     double now = nowMs();
-    int n = std::min(3, std::max(1, (int) lround((now - lastDraw) / period)));   // whole display periods: no wake-up jitter
-    float dt = (float) (n * period / 1000.0);
+    double gap = lastVs ? (vsyncNs - lastVs) / 1e9 : 0;   // exact vsync-to-vsync time: no wake-up jitter
+    float dt = (float) ((gap > 0 && gap < 0.034) ? gap : 1.0 / 60);
     flingT = now;
     float want = vel * dt;
     float got = scrollBy(want);
@@ -896,14 +898,13 @@ static void frame() {
   dirty = false;
   frameNo++;
   {
-    double raw = t0 - lastDraw;
-    lastDraw = t0;
-    if (raw < 50) {
-      if (raw > 3 && raw < period * 0.75) period = raw;
-      else if (raw < period * 1.25) period = period * 0.97 + raw * 0.03;
+    double raw = lastVs ? (vsyncNs - lastVs) / 1e6 : 0;
+    lastVs = vsyncNs;
+    if (raw > 1 && raw < 50) {
       stN++;
+      if (raw < stMin) stMin = raw;
       if (raw > stWorst) stWorst = raw;
-      if (raw > period * 1.5) stDrops++;
+      if (stMin < 1e8 && raw > stMin * 1.5) stDrops++;
     }
   }
   if (view != VIEW) scrollBy(0);   // clamp (also after rotation / rescan)
@@ -924,6 +925,22 @@ static void frame() {
   cpuAvg = cpuAvg * 0.9 + (nowMs() - t0) * 0.1;
   if (kStats) drawStats();
   eglSwapBuffers(dpy, surf);
+  if (touching || fling) dirty = true;   // keep frames continuous while dragging/flinging
+}
+
+static void onVsync(int64_t ns, void*) {
+  vsyncPosted = false;
+  frame(ns);
+  if (dirty && surf != EGL_NO_SURFACE) {
+    vsyncPosted = true;
+    AChoreographer_postFrameCallback64(AChoreographer_getInstance(), onVsync, nullptr);
+  }
+}
+
+static void postVsync() {
+  if (vsyncPosted) return;
+  vsyncPosted = true;
+  AChoreographer_postFrameCallback64(AChoreographer_getInstance(), onVsync, nullptr);
 }
 
 // ------------------------------------------------------------------ entry
@@ -946,7 +963,7 @@ extern "C" void android_main(android_app* a) {
 
   while (!a->destroyRequested) {
     if (!permitted && hasPerm()) { permitted = true; needScan = true; dirty = true; }
-    int timeout = dirty ? 0 : (permitted ? -1 : 300);
+    int timeout = permitted ? -1 : 300;
     int ev;
     android_poll_source* src;
     while (ALooper_pollOnce(timeout, nullptr, &ev, (void**) &src) >= 0) {
@@ -954,7 +971,7 @@ extern "C" void android_main(android_app* a) {
       timeout = 0;
     }
     if (a->destroyRequested) break;
-    frame();
+    postVsync();   // frame() runs on the next vsync, never on input timing
   }
 
   {
