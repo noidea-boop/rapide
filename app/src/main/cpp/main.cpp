@@ -1,0 +1,866 @@
+// Brute-force gallery. NativeActivity + GLES3 + AImageDecoder. One file on purpose.
+// Folder list -> thumbnail grid -> fullscreen. No animations, no cloud, no Java.
+#include <android_native_app_glue.h>
+#include <android/imagedecoder.h>
+#include <android/bitmap.h>
+#include <android/configuration.h>
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <jni.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#ifndef EGL_OPENGL_ES3_BIT
+#define EGL_OPENGL_ES3_BIT 0x40
+#endif
+
+// ------------------------------------------------------------------ tunables
+static const bool   kStats    = true;  // overlay: first-thumb time, cpu ms/frame, texture count
+static const int    kThumb    = 256;   // thumbnail short side (px)
+static const int    kThumbMax = 1024;  // thumbnail long side cap (px)
+static const size_t kMaxTex   = 256;   // GPU thumbnail cache (textures)
+static const int    kWorkers  = 4;     // decode threads
+static const size_t kDoneCap  = 24;    // decoded-but-not-uploaded cap
+static const int    kUploads  = 8;     // max texture uploads per frame
+static const int    kWarm     = 12;    // folder list: pre-decode this many thumbs per visible folder
+
+static double nowMs() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
+// ------------------------------------------------------------------ data
+struct Img { int64_t id; std::string path; };
+struct Folder { std::string name; std::vector<int> items; };   // items: indexes into imgs
+struct ScanRes { std::vector<Img> imgs; std::vector<Folder> folders; };
+struct Job { int64_t id; std::string path; };
+struct Res { int64_t id = 0; int w = 0, h = 0; std::vector<uint8_t> px; };   // w == 0 -> failed
+struct FullReq { bool has = false; int64_t id = 0; std::string path; int w = 0, h = 0; };
+struct Tex { GLuint t; int w, h; uint32_t use; };
+struct TextTex { GLuint t = 0; int w = 0, h = 0; };
+
+static android_app* app;
+static JNIEnv* env;            // main thread only
+static jobject act;
+static ALooper* mainLooper;
+static float dp = 2.6f;
+static double tStart, firstThumb, cpuAvg;
+static bool dirty = true, permitted, requested, needScan, scanned;
+
+static std::vector<Img> imgs;          // main thread only
+static std::vector<Folder> folders;    // main thread only
+
+// shared with worker threads (guarded by mu)
+static std::mutex mu;
+static std::condition_variable cv;
+static std::deque<Job> wanted;
+static std::unordered_set<int64_t> pending;   // picked up by a worker, not yet uploaded
+static std::vector<Res> done;
+static FullReq fullReq;
+static Res fullRes;
+static bool fullHas, quitting, scanning, scanReady;
+static ScanRes scanRes;
+
+// view state
+enum { LIST, GRID, VIEW };
+static int view = LIST, curFolder, viewPos, scrollDir = 1;
+static float listScroll, gridScroll, vel;
+static bool fling;
+static double flingT;
+static int curW, curH, cols = 3;
+static float gap = 2, cellSz = 100, pitch = 102, rowH = 160;
+
+// GL state
+static EGLDisplay dpy = EGL_NO_DISPLAY;
+static EGLSurface surf = EGL_NO_SURFACE;
+static EGLContext ctx = EGL_NO_CONTEXT;
+static EGLConfig cfg;
+static GLuint prog, grayTex, fullTex;
+static GLint uRect, uUV, uScr;
+static int64_t fullId;
+static int fullW, fullH;
+static uint32_t frameNo;
+static std::unordered_map<int64_t, Tex> tex;
+static std::unordered_set<int64_t> failed;
+static std::unordered_map<int, TextTex> names;
+static TextTex statsT, msgT;
+static std::string msgS;
+static std::vector<int> wantIdx;
+
+// ------------------------------------------------------------------ utf
+static std::string toUtf8(const jchar* s, int n) {
+  std::string o;
+  o.reserve(n);
+  for (int i = 0; i < n; i++) {
+    uint32_t c = s[i];
+    if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] < 0xE000)
+      c = 0x10000 + ((c - 0xD800) << 10) + (s[++i] - 0xDC00);
+    if (c < 0x80) {
+      o += (char)c;
+    } else if (c < 0x800) {
+      o += (char)(0xC0 | (c >> 6));
+      o += (char)(0x80 | (c & 63));
+    } else if (c < 0x10000) {
+      o += (char)(0xE0 | (c >> 12));
+      o += (char)(0x80 | ((c >> 6) & 63));
+      o += (char)(0x80 | (c & 63));
+    } else {
+      o += (char)(0xF0 | (c >> 18));
+      o += (char)(0x80 | ((c >> 12) & 63));
+      o += (char)(0x80 | ((c >> 6) & 63));
+      o += (char)(0x80 | (c & 63));
+    }
+  }
+  return o;
+}
+
+static std::u16string toUtf16(const std::string& s) {
+  std::u16string o;
+  size_t i = 0;
+  while (i < s.size()) {
+    uint32_t c = (uint8_t)s[i++];
+    int n = c < 0x80 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+    if (n) c &= (0x3Fu >> n);
+    while (n-- > 0 && i < s.size()) c = (c << 6) | ((uint8_t)s[i++] & 0x3F);
+    if (c >= 0x10000) {
+      c -= 0x10000;
+      o += (char16_t)(0xD800 + (c >> 10));
+      o += (char16_t)(0xDC00 + (c & 0x3FF));
+    } else {
+      o += (char16_t)c;
+    }
+  }
+  return o;
+}
+
+// ------------------------------------------------------------------ JNI
+static const char* permName() {
+  return app->activity->sdkVersion >= 33 ? "android.permission.READ_MEDIA_IMAGES"
+                                         : "android.permission.READ_EXTERNAL_STORAGE";
+}
+
+static bool hasPerm() {
+  env->PushLocalFrame(16);
+  jclass ac = env->GetObjectClass(act);
+  jstring s = env->NewStringUTF(permName());
+  jint r = env->CallIntMethod(act, env->GetMethodID(ac, "checkSelfPermission", "(Ljava/lang/String;)I"), s);
+  if (env->ExceptionCheck()) { env->ExceptionClear(); r = -1; }
+  env->PopLocalFrame(nullptr);
+  return r == 0;
+}
+
+static void requestPerm() {
+  env->PushLocalFrame(16);
+  jclass ac = env->GetObjectClass(act);
+  jclass sc = env->FindClass("java/lang/String");
+  jobjectArray arr = env->NewObjectArray(1, sc, env->NewStringUTF(permName()));
+  env->CallVoidMethod(act, env->GetMethodID(ac, "requestPermissions", "([Ljava/lang/String;I)V"), arr, 1);
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->PopLocalFrame(nullptr);
+}
+
+// Query MediaStore: only _id and _data. Folder = parent directory of the path.
+static ScanRes scan(JNIEnv* e) {
+  ScanRes out;
+  e->PushLocalFrame(64);
+  jclass ac = e->GetObjectClass(act);
+  jclass sc = e->FindClass("java/lang/String");
+  jclass mc = e->FindClass("android/provider/MediaStore$Images$Media");
+  jobject uri = e->GetStaticObjectField(mc, e->GetStaticFieldID(mc, "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;"));
+  jobject cr = e->CallObjectMethod(act, e->GetMethodID(ac, "getContentResolver", "()Landroid/content/ContentResolver;"));
+  jclass crc = e->FindClass("android/content/ContentResolver");
+  jobjectArray proj = e->NewObjectArray(2, sc, nullptr);
+  e->SetObjectArrayElement(proj, 0, e->NewStringUTF("_id"));
+  e->SetObjectArrayElement(proj, 1, e->NewStringUTF("_data"));
+  jmethodID q = e->GetMethodID(crc, "query",
+      "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;");
+  jobject cur = e->CallObjectMethod(cr, q, uri, proj, (jobject) nullptr, (jobject) nullptr,
+                                    e->NewStringUTF("date_modified DESC"));
+  if (e->ExceptionCheck()) { e->ExceptionClear(); cur = nullptr; }
+  if (!cur) { e->PopLocalFrame(nullptr); return out; }
+
+  jclass cc = e->FindClass("android/database/Cursor");
+  jmethodID next = e->GetMethodID(cc, "moveToNext", "()Z");
+  jmethodID getL = e->GetMethodID(cc, "getLong", "(I)J");
+  jmethodID getS = e->GetMethodID(cc, "getString", "(I)Ljava/lang/String;");
+  jmethodID closeM = e->GetMethodID(cc, "close", "()V");
+
+  std::unordered_map<std::string, int> fm;
+  while (e->CallBooleanMethod(cur, next)) {
+    jstring js = (jstring) e->CallObjectMethod(cur, getS, 1);
+    if (!js) continue;
+    const jchar* ch = e->GetStringChars(js, nullptr);
+    std::string p = toUtf8(ch, e->GetStringLength(js));
+    e->ReleaseStringChars(js, ch);
+    e->DeleteLocalRef(js);
+    size_t sl = p.rfind('/');
+    if (sl == std::string::npos) continue;
+    std::string dir = p.substr(0, sl);
+    int fi;
+    auto it = fm.find(dir);
+    if (it == fm.end()) {
+      fi = (int) out.folders.size();
+      fm.emplace(dir, fi);
+      size_t s2 = dir.rfind('/');
+      out.folders.push_back(Folder{dir.substr(s2 == std::string::npos ? 0 : s2 + 1), {}});
+    } else {
+      fi = it->second;
+    }
+    int idx = (int) out.imgs.size();
+    out.folders[fi].items.push_back(idx);
+    out.imgs.push_back(Img{(int64_t) e->CallLongMethod(cur, getL, 0), std::move(p)});
+  }
+  e->CallVoidMethod(cur, closeM);
+  if (e->ExceptionCheck()) e->ExceptionClear();
+  e->PopLocalFrame(nullptr);
+  return out;
+}
+
+static void startScan() {
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (scanning) return;
+    scanning = true;
+  }
+  std::thread([] {
+    JNIEnv* e = nullptr;
+    JavaVM* vm = app->activity->vm;
+    vm->AttachCurrentThread(&e, nullptr);
+    ScanRes r = scan(e);
+    vm->DetachCurrentThread();
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      scanRes = std::move(r);
+      scanReady = true;
+      scanning = false;
+    }
+    ALooper_wakeUp(mainLooper);
+  }).detach();
+}
+
+// ------------------------------------------------------------------ GL helpers
+static const char* VS = R"(#version 300 es
+uniform vec4 uRect;
+uniform vec4 uUV;
+uniform vec2 uScr;
+out vec2 vUV;
+void main() {
+  vec2 a = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+  vec2 p = uRect.xy + a * uRect.zw;
+  gl_Position = vec4(p.x / uScr.x * 2.0 - 1.0, 1.0 - p.y / uScr.y * 2.0, 0.0, 1.0);
+  vUV = mix(uUV.xy, uUV.zw, a);
+})";
+
+static const char* FS = R"(#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+in vec2 vUV;
+out vec4 o;
+void main() { o = texture(uTex, vUV); })";
+
+static GLuint newTex() {
+  GLuint t;
+  glGenTextures(1, &t);
+  glBindTexture(GL_TEXTURE_2D, t);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  return t;
+}
+
+static GLuint upload(const Res& r, GLuint t) {
+  if (!t) t = newTex(); else glBindTexture(GL_TEXTURE_2D, t);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.w, r.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, r.px.data());
+  return t;
+}
+
+static void initGL() {
+  GLuint vs = glCreateShader(GL_VERTEX_SHADER), fs = glCreateShader(GL_FRAGMENT_SHADER);
+  glShaderSource(vs, 1, &VS, nullptr);
+  glCompileShader(vs);
+  glShaderSource(fs, 1, &FS, nullptr);
+  glCompileShader(fs);
+  prog = glCreateProgram();
+  glAttachShader(prog, vs);
+  glAttachShader(prog, fs);
+  glLinkProgram(prog);
+  glUseProgram(prog);
+  uRect = glGetUniformLocation(prog, "uRect");
+  uUV = glGetUniformLocation(prog, "uUV");
+  uScr = glGetUniformLocation(prog, "uScr");
+  glUniform1i(glGetUniformLocation(prog, "uTex"), 0);
+  glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);   // text bitmaps are premultiplied
+  grayTex = newTex();
+  const uint8_t g[4] = {42, 42, 42, 255};
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, g);
+}
+
+static void quad(float x, float y, float w, float h, float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1) {
+  glUniform4f(uRect, x, y, w, h);
+  glUniform4f(uUV, u0, v0, u1, v1);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+static void drawTex(GLuint t, float x, float y, float w, float h) {
+  glBindTexture(GL_TEXTURE_2D, t);
+  quad(x, y, w, h);
+}
+
+// Text via android.graphics (system fonts, fallbacks, emoji for free), uploaded as a texture.
+static TextTex makeText(const std::string& utf8, float px) {
+  TextTex r;
+  env->PushLocalFrame(32);
+  std::u16string u = toUtf16(utf8);
+  jstring js = env->NewString((const jchar*) u.data(), (jsize) u.size());
+  jclass pc = env->FindClass("android/graphics/Paint");
+  jobject p = env->NewObject(pc, env->GetMethodID(pc, "<init>", "(I)V"), 1);   // ANTI_ALIAS_FLAG
+  env->CallVoidMethod(p, env->GetMethodID(pc, "setTextSize", "(F)V"), px);
+  env->CallVoidMethod(p, env->GetMethodID(pc, "setColor", "(I)V"), (jint) 0xFFFFFFFF);
+  float tw = env->CallFloatMethod(p, env->GetMethodID(pc, "measureText", "(Ljava/lang/String;)F"), js);
+  float asc = env->CallFloatMethod(p, env->GetMethodID(pc, "ascent", "()F"));
+  float desc = env->CallFloatMethod(p, env->GetMethodID(pc, "descent", "()F"));
+  int w = std::max(1, std::min(4096, (int) ceilf(tw) + 2));
+  int h = std::max(1, (int) ceilf(desc - asc) + 2);
+  jclass bc = env->FindClass("android/graphics/Bitmap");
+  jclass cc = env->FindClass("android/graphics/Bitmap$Config");
+  jobject conf = env->GetStaticObjectField(cc, env->GetStaticFieldID(cc, "ARGB_8888", "Landroid/graphics/Bitmap$Config;"));
+  jobject bmp = env->CallStaticObjectMethod(bc,
+      env->GetStaticMethodID(bc, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"), w, h, conf);
+  jclass cvc = env->FindClass("android/graphics/Canvas");
+  jobject cv_ = env->NewObject(cvc, env->GetMethodID(cvc, "<init>", "(Landroid/graphics/Bitmap;)V"), bmp);
+  env->CallVoidMethod(cv_, env->GetMethodID(cvc, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
+                      js, 1.0f, 1.0f - asc, p);
+  AndroidBitmapInfo bi;
+  void* pix = nullptr;
+  if (AndroidBitmap_getInfo(env, bmp, &bi) == 0 && AndroidBitmap_lockPixels(env, bmp, &pix) == 0) {
+    r.t = newTex();
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, bi.stride / 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pix);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    AndroidBitmap_unlockPixels(env, bmp);
+    r.w = w;
+    r.h = h;
+  }
+  env->CallVoidMethod(bmp, env->GetMethodID(bc, "recycle", "()V"));
+  if (env->ExceptionCheck()) env->ExceptionClear();
+  env->PopLocalFrame(nullptr);
+  return r;
+}
+
+static void freeText(TextTex& t) {
+  if (t.t) glDeleteTextures(1, &t.t);
+  t = TextTex();
+}
+
+static void clearNames() {
+  for (auto& kv : names) glDeleteTextures(1, &kv.second.t);
+  names.clear();
+}
+
+// ------------------------------------------------------------------ EGL
+static void initWindow(ANativeWindow* w) {
+  if (dpy == EGL_NO_DISPLAY) {
+    dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    eglInitialize(dpy, nullptr, nullptr);
+    const EGLint ca[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
+    EGLint n = 0;
+    eglChooseConfig(dpy, ca, &cfg, 1, &n);
+    const EGLint xa[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, xa);
+  }
+  surf = eglCreateWindowSurface(dpy, cfg, w, nullptr);
+  eglMakeCurrent(dpy, surf, surf, ctx);
+  eglSwapInterval(dpy, 1);
+  if (!prog) initGL();
+}
+
+static void termWindow() {
+  if (surf != EGL_NO_SURFACE) {
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx);   // keep the context (and textures)
+    eglDestroySurface(dpy, surf);
+    surf = EGL_NO_SURFACE;
+  }
+}
+
+// ------------------------------------------------------------------ decode workers
+static bool decodeFile(const std::string& path, bool thumb, int maxW, int maxH, Res& r) {
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  AImageDecoder* d = nullptr;
+  bool ok = false;
+  if (AImageDecoder_createFromFd(fd, &d) == ANDROID_IMAGE_DECODER_SUCCESS) {
+    const AImageDecoderHeaderInfo* hi = AImageDecoder_getHeaderInfo(d);
+    int w = AImageDecoderHeaderInfo_getWidth(hi), h = AImageDecoderHeaderInfo_getHeight(hi);
+    if (w > 0 && h > 0) {
+      float s = thumb ? std::min((float) kThumb / std::min(w, h), (float) kThumbMax / std::max(w, h))
+                      : std::min((float) maxW / w, (float) maxH / h);
+      int tw = w, th = h;
+      if (s < 1.f) {
+        tw = std::max(1, (int) lroundf(w * s));
+        th = std::max(1, (int) lroundf(h * s));
+        if (AImageDecoder_setTargetSize(d, tw, th) != ANDROID_IMAGE_DECODER_SUCCESS) { tw = w; th = h; }
+      }
+      size_t stride = AImageDecoder_getMinimumStride(d);
+      r.px.resize(stride * th);
+      if (AImageDecoder_decodeImage(d, r.px.data(), stride, r.px.size()) == ANDROID_IMAGE_DECODER_SUCCESS) {
+        r.w = tw;
+        r.h = th;
+        ok = true;
+      }
+    }
+    AImageDecoder_delete(d);
+  }
+  close(fd);
+  if (!ok) { r.w = r.h = 0; r.px.clear(); }
+  return ok;
+}
+
+static void worker() {
+  for (;;) {
+    Job j;
+    FullReq fr;
+    bool full = false;
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [] { return quitting || fullReq.has || (!wanted.empty() && done.size() < kDoneCap); });
+      if (quitting) return;
+      if (fullReq.has) {
+        fr = fullReq;
+        fullReq.has = false;
+        full = true;
+      } else {
+        j = std::move(wanted.front());
+        wanted.pop_front();
+        pending.insert(j.id);
+      }
+    }
+    Res r;
+    if (full) {
+      r.id = fr.id;
+      decodeFile(fr.path, false, fr.w, fr.h, r);
+      std::lock_guard<std::mutex> lk(mu);
+      fullRes = std::move(r);
+      fullHas = true;
+    } else {
+      r.id = j.id;
+      decodeFile(j.path, true, 0, 0, r);
+      std::lock_guard<std::mutex> lk(mu);
+      done.push_back(std::move(r));
+    }
+    ALooper_wakeUp(mainLooper);
+  }
+}
+
+// ------------------------------------------------------------------ layout / scrolling
+static void metrics() {
+  if (curW <= 0) return;
+  cols = std::max(3, (int) (curW / (96 * dp)));
+  gap = std::max(1.f, dp);
+  cellSz = (curW - gap * (cols - 1)) / cols;
+  pitch = cellSz + gap;
+  rowH = 64 * dp;
+}
+
+static float maxScroll() {
+  float ch = 0;
+  if (view == LIST) {
+    ch = folders.size() * rowH;
+  } else if (view == GRID && curFolder < (int) folders.size()) {
+    int n = (int) folders[curFolder].items.size();
+    ch = ((n + cols - 1) / cols) * pitch - gap;
+  }
+  return std::max(0.f, ch - curH);
+}
+
+static float scrollBy(float d) {
+  float& s = (view == LIST) ? listScroll : gridScroll;
+  float old = s;
+  s = std::min(std::max(s + d, 0.f), maxScroll());
+  if (d != 0) scrollDir = d > 0 ? 1 : -1;
+  return s - old;
+}
+
+static int64_t viewId() { return imgs[folders[curFolder].items[viewPos]].id; }
+
+static void requestFull() {
+  const Img& m = imgs[folders[curFolder].items[viewPos]];
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    fullReq.has = true;
+    fullReq.id = m.id;
+    fullReq.path = m.path;
+    fullReq.w = curW;
+    fullReq.h = curH;
+    fullHas = false;
+  }
+  cv.notify_one();
+  dirty = true;
+}
+
+static bool goBack() {
+  if (view == VIEW) { view = GRID; fullId = 0; dirty = true; return true; }
+  if (view == GRID) { view = LIST; needScan = true; dirty = true; return true; }
+  return false;
+}
+
+// ------------------------------------------------------------------ input
+static float tx0, ty0, tly;
+static double tlt;
+static bool moved;
+
+static void tap(float x, float y) {
+  if (view == LIST) {
+    int r = (int) floorf((y + listScroll) / rowH);
+    if (r >= 0 && r < (int) folders.size()) { curFolder = r; view = GRID; gridScroll = 0; }
+  } else if (view == GRID && curFolder < (int) folders.size()) {
+    int c = (int) (x / pitch), r = (int) floorf((y + gridScroll) / pitch);
+    int i = r * cols + c;
+    if (c < cols && r >= 0 && i < (int) folders[curFolder].items.size()) {
+      viewPos = i;
+      view = VIEW;
+      fullId = 0;
+      requestFull();
+    }
+  }
+}
+
+static void swipe(float x, float y) {
+  float dx = x - tx0, dy = y - ty0;
+  if (fabsf(dx) > curW * 0.12f && fabsf(dx) > fabsf(dy)) {
+    int n = (int) folders[curFolder].items.size();
+    int np = viewPos + (dx < 0 ? 1 : -1);
+    if (np >= 0 && np < n) { viewPos = np; fullId = 0; requestFull(); }
+  }
+}
+
+static int32_t onInput(android_app*, AInputEvent* e) {
+  int type = AInputEvent_getType(e);
+  if (type == AINPUT_EVENT_TYPE_MOTION) {
+    int action = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
+    float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
+    double t = AMotionEvent_getEventTime(e) / 1e9;
+    if (action == AMOTION_EVENT_ACTION_DOWN) {
+      tx0 = x; ty0 = y; tly = y; tlt = t; vel = 0; moved = false; fling = false;
+    } else if (action == AMOTION_EVENT_ACTION_MOVE) {
+      if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) moved = true;
+      if (moved && view != VIEW) {
+        float dy = y - tly;
+        double dt = t - tlt;
+        scrollBy(-dy);
+        if (dt > 0) vel = 0.6f * vel + 0.4f * (float) (-dy / dt);
+      }
+      tly = y; tlt = t;
+    } else if (action == AMOTION_EVENT_ACTION_UP) {
+      if (!moved) tap(x, y);
+      else if (view == VIEW) swipe(x, y);
+      else if (t - tlt < 0.08 && fabsf(vel) > 150.f) { fling = true; flingT = nowMs(); }
+    }
+    dirty = true;
+    return 1;
+  }
+  if (type == AINPUT_EVENT_TYPE_KEY && AKeyEvent_getKeyCode(e) == AKEYCODE_BACK && view != LIST) {
+    if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_UP) goBack();
+    return 1;
+  }
+  return 0;
+}
+
+static void onCmd(android_app* a, int32_t cmd) {
+  if (cmd == APP_CMD_INIT_WINDOW && a->window) {
+    initWindow(a->window);
+  } else if (cmd == APP_CMD_TERM_WINDOW) {
+    termWindow();
+  } else if (cmd == APP_CMD_RESUME) {
+    if (!permitted && !requested) { requested = true; requestPerm(); }
+    if (permitted && view == LIST) needScan = true;
+  }
+  dirty = true;
+}
+
+// ------------------------------------------------------------------ per-frame work
+static void wantImg(int i) { wantIdx.push_back(i); }
+
+static void publishWanted() {
+  std::deque<Job> q;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    for (int i : wantIdx) {
+      const Img& m = imgs[i];
+      if (tex.count(m.id) || failed.count(m.id) || pending.count(m.id)) continue;
+      q.push_back(Job{m.id, m.path});
+    }
+    wanted = std::move(q);
+    if (!wanted.empty()) cv.notify_all();
+  }
+  wantIdx.clear();
+}
+
+// returns true if something was uploaded
+static bool drain() {
+  std::vector<Res> batch;
+  Res fr;
+  bool gotFull = false, more = false;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    size_t n = std::min(done.size(), (size_t) kUploads);
+    for (size_t i = 0; i < n; i++) {
+      pending.erase(done[i].id);
+      batch.push_back(std::move(done[i]));
+    }
+    done.erase(done.begin(), done.begin() + n);
+    more = !done.empty();
+    if (fullHas) { fr = std::move(fullRes); fullHas = false; gotFull = true; }
+  }
+  if (!batch.empty()) cv.notify_all();
+
+  bool changed = false;
+  for (Res& r : batch) {
+    if (!r.w) { failed.insert(r.id); continue; }
+    Tex& t = tex[r.id];
+    t.t = upload(r, t.t);
+    t.w = r.w;
+    t.h = r.h;
+    t.use = frameNo;
+    if (!firstThumb) firstThumb = nowMs() - tStart;
+    changed = true;
+  }
+  if (changed && tex.size() > kMaxTex) {   // evict least-recently-drawn
+    std::vector<std::pair<uint32_t, int64_t>> v;
+    for (auto& kv : tex) if (kv.second.use != frameNo) v.push_back({kv.second.use, kv.first});
+    std::sort(v.begin(), v.end());
+    size_t del = std::min(v.size(), tex.size() - kMaxTex + 32);
+    for (size_t i = 0; i < del; i++) {
+      glDeleteTextures(1, &tex[v[i].second].t);
+      tex.erase(v[i].second);
+    }
+  }
+  if (gotFull && fr.w && view == VIEW && curFolder < (int) folders.size() && fr.id == viewId()) {
+    fullTex = upload(fr, fullTex);
+    fullId = fr.id;
+    fullW = fr.w;
+    fullH = fr.h;
+    changed = true;
+  }
+  if (more) dirty = true;
+  return changed;
+}
+
+static void applyScan() {
+  if (view != LIST) return;   // keep indices stable while a folder is open
+  ScanRes r;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!scanReady) return;
+    r = std::move(scanRes);
+    scanReady = false;
+  }
+  imgs = std::move(r.imgs);
+  folders = std::move(r.folders);
+  clearNames();
+  scanned = true;
+  dirty = true;
+}
+
+static void drawCell(int idx, float x, float y, float s) {
+  auto it = tex.find(imgs[idx].id);
+  if (it == tex.end()) { drawTex(grayTex, x, y, s, s); return; }
+  Tex& t = it->second;
+  t.use = frameNo;
+  float u0 = 0, v0 = 0, u1 = 1, v1 = 1;   // center-crop to a square
+  if (t.w > t.h) { float k = (1.f - (float) t.h / t.w) * .5f; u0 = k; u1 = 1.f - k; }
+  else if (t.h > t.w) { float k = (1.f - (float) t.w / t.h) * .5f; v0 = k; v1 = 1.f - k; }
+  glBindTexture(GL_TEXTURE_2D, t.t);
+  quad(x, y, s, s, u0, v0, u1, v1);
+}
+
+static void drawList() {
+  int n = (int) folders.size();
+  if (!n) return;
+  int r0 = std::max(0, (int) floorf(listScroll / rowH));
+  int r1 = std::min(n - 1, (int) floorf((listScroll + curH) / rowH));
+  glEnable(GL_BLEND);
+  for (int r = r0; r <= r1; r++) {
+    auto it = names.find(r);
+    if (it == names.end()) it = names.emplace(r, makeText(folders[r].name, 18 * dp)).first;
+    const TextTex& t = it->second;
+    float y = r * rowH - listScroll;
+    drawTex(t.t, 16 * dp, y + (rowH - t.h) * .5f, (float) t.w, (float) t.h);
+    drawTex(grayTex, 0, y + rowH - 1, (float) curW, 1);
+  }
+  glDisable(GL_BLEND);
+  for (int r = r0; r <= r1; r++) {   // warm the first thumbs of visible folders: opening one is instant
+    const auto& items = folders[r].items;
+    for (int k = 0; k < kWarm && k < (int) items.size(); k++) wantImg(items[k]);
+  }
+}
+
+static void drawGrid() {
+  const auto& items = folders[curFolder].items;
+  int n = (int) items.size();
+  int rows = (n + cols - 1) / cols;
+  if (!rows) return;
+  int r0 = std::max(0, (int) floorf(gridScroll / pitch));
+  int r1 = std::min(rows - 1, (int) floorf((gridScroll + curH) / pitch));
+  for (int r = r0; r <= r1; r++) {
+    for (int c = 0; c < cols; c++) {
+      int i = r * cols + c;
+      if (i >= n) break;
+      drawCell(items[i], c * pitch, r * pitch - gridScroll, cellSz);
+      wantImg(items[i]);
+    }
+  }
+  auto pre = [&](int r) {   // prefetch: 4 rows ahead of the scroll direction, 2 behind
+    if (r < 0 || r >= rows) return;
+    for (int c = 0; c < cols; c++) { int i = r * cols + c; if (i < n) wantImg(items[i]); }
+  };
+  for (int k = 1; k <= 4; k++) pre(scrollDir > 0 ? r1 + k : r0 - k);
+  for (int k = 1; k <= 2; k++) pre(scrollDir > 0 ? r0 - k : r1 + k);
+}
+
+static void drawView() {
+  const auto& items = folders[curFolder].items;
+  int idx = items[viewPos];
+  int64_t id = imgs[idx].id;
+  GLuint t = 0;
+  int w = 0, h = 0;
+  if (fullId == id) {
+    t = fullTex; w = fullW; h = fullH;
+  } else {
+    auto it = tex.find(id);
+    if (it != tex.end()) { t = it->second.t; w = it->second.w; h = it->second.h; it->second.use = frameNo; }
+  }
+  if (t && w > 0 && h > 0) {
+    float s = std::min((float) curW / w, (float) curH / h);
+    float dw = w * s, dh = h * s;
+    drawTex(t, (curW - dw) * .5f, (curH - dh) * .5f, dw, dh);
+  }
+  wantImg(idx);
+  if (viewPos + 1 < (int) items.size()) wantImg(items[viewPos + 1]);
+  if (viewPos > 0) wantImg(items[viewPos - 1]);
+}
+
+static void drawMsg(const char* s) {
+  if (msgS != s) { msgS = s; freeText(msgT); msgT = makeText(s, 16 * dp); }
+  glEnable(GL_BLEND);
+  drawTex(msgT.t, (curW - msgT.w) * .5f, (curH - msgT.h) * .5f, (float) msgT.w, (float) msgT.h);
+  glDisable(GL_BLEND);
+}
+
+static void drawStats() {
+  static double last;
+  double now = nowMs();
+  if (now - last > 500) {
+    last = now;
+    char b[96];
+    snprintf(b, sizeof b, "1st thumb %.0f ms | cpu %.1f ms | tex %d", firstThumb, cpuAvg, (int) tex.size());
+    freeText(statsT);
+    statsT = makeText(b, 12 * dp);
+  }
+  if (!statsT.t) return;
+  drawTex(grayTex, 0, 0, statsT.w + 8.f * dp, statsT.h + 4.f * dp);
+  glEnable(GL_BLEND);
+  drawTex(statsT.t, 4 * dp, 2 * dp, (float) statsT.w, (float) statsT.h);
+  glDisable(GL_BLEND);
+}
+
+static void frame() {
+  if (surf == EGL_NO_SURFACE) return;
+  double t0 = nowMs();
+  EGLint w = 0, h = 0;
+  eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
+  eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
+  if (w != curW || h != curH) { curW = w; curH = h; dirty = true; }
+  metrics();
+
+  if (permitted && needScan) { needScan = false; startScan(); }
+  applyScan();
+  if (drain()) dirty = true;
+  if (view != LIST && curFolder >= (int) folders.size()) view = LIST;
+
+  if (fling) {
+    double now = nowMs();
+    float dt = (float) std::min(0.05, (now - flingT) / 1000.0);
+    flingT = now;
+    float want = vel * dt;
+    float got = scrollBy(want);
+    vel *= expf(-2.5f * dt);
+    if (fabsf(vel) < 30.f || fabsf(got) < fabsf(want) * 0.5f) fling = false;
+    dirty = true;
+  }
+  if (!dirty) return;
+  dirty = false;
+  frameNo++;
+  if (view != VIEW) scrollBy(0);   // clamp (also after rotation / rescan)
+
+  glViewport(0, 0, curW, curH);
+  float bg = view == VIEW ? 0.f : 0.06f;
+  glClearColor(bg, bg, bg, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glUniform2f(uScr, (float) curW, (float) curH);
+
+  if (!permitted) drawMsg("Allow photo access in Settings");
+  else if (scanned && folders.empty()) drawMsg("No images found");
+  else if (view == LIST) drawList();
+  else if (view == GRID) drawGrid();
+  else drawView();
+  publishWanted();
+
+  cpuAvg = cpuAvg * 0.9 + (nowMs() - t0) * 0.1;
+  if (kStats) drawStats();
+  eglSwapBuffers(dpy, surf);
+}
+
+// ------------------------------------------------------------------ entry
+extern "C" void android_main(android_app* a) {
+  tStart = nowMs();
+  app = a;
+  a->onAppCmd = onCmd;
+  a->onInputEvent = onInput;
+  a->activity->vm->AttachCurrentThread(&env, nullptr);
+  act = a->activity->clazz;
+  mainLooper = ALooper_forThread();
+  int dens = AConfiguration_getDensity(a->config);
+  if (dens > 0 && dens < 1000) dp = dens / 160.f;
+
+  std::vector<std::thread> ws;
+  for (int i = 0; i < kWorkers; i++) ws.emplace_back(worker);
+
+  permitted = hasPerm();
+  needScan = permitted;
+
+  while (!a->destroyRequested) {
+    if (!permitted && hasPerm()) { permitted = true; needScan = true; dirty = true; }
+    int timeout = dirty ? 0 : (permitted ? -1 : 300);
+    int ev;
+    android_poll_source* src;
+    while (ALooper_pollOnce(timeout, nullptr, &ev, (void**) &src) >= 0) {
+      if (src) src->process(a, src);
+      timeout = 0;
+    }
+    if (a->destroyRequested) break;
+    frame();
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    quitting = true;
+  }
+  cv.notify_all();
+  for (auto& t : ws) t.join();
+  _exit(0);   // all state is static: always start fresh next launch
+}
