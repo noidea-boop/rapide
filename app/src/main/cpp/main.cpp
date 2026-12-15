@@ -43,6 +43,11 @@ static const size_t kMaxTex   = 256;   // GPU thumbnail cache (textures)
 static const int    kWorkers  = 3;     // decode threads
 static const size_t kDoneCap  = 24;    // decoded-but-not-uploaded cap
 static const int    kWarm     = 12;    // folder list: pre-decode this many thumbs per visible folder
+static const float  kFlingFric = 2.5f;    // fling: exponential velocity decay per second
+static const float  kFlingMinDp = 50.f;   // fling: slower releases just stop (dp/s)
+static const float  kFlingMaxDp = 3000.f; // fling: velocity cap (dp/s)
+static const float  kStopDp = 5.f;        // fling ends below this speed (dp/s)
+static const double kResampleLat = 0.005; // drag follows the finger as it was this long before vsync (s)
 
 static double nowMs() {
   timespec ts;
@@ -129,7 +134,7 @@ static std::atomic<int64_t> decN{0}, decUs{0}, decMaxUs{0}, upN{0}, upUs{0};
 static double pDrain, pDraw, pPub, pSwap;     // phase times of the previous frame (ms)
 static double latSum, latMax, evMs, statsLast, copiedUntil, panelHz = 60;
 static int latN, dropLines;
-static bool ignoreTouch;
+static bool ignoreTouch, ignoreScroll, stoppedFling;
 
 static void logf(const char* fmt, ...) {
   char b[220];
@@ -674,7 +679,7 @@ static void metrics() {
   gap = std::max(1.f, dp);
   cellSz = (curW - gap * (cols - 1)) / cols;
   pitch = cellSz + gap;
-  rowH = 64 * dp;
+  rowH = roundf(64 * dp);   // whole pixels: rows never land on fractions while scrolling
 }
 
 static float maxScroll() {
@@ -692,7 +697,7 @@ static float scrollBy(float d) {
   float& s = (view == LIST) ? listScroll : gridScroll;
   float old = s;
   s = std::min(std::max(s + d, 0.f), maxScroll());
-  if (d != 0) scrollDir = d > 0 ? 1 : -1;
+  if (fabsf(d) >= 1.f) scrollDir = d > 0 ? 1 : -1;   // ignore sub-pixel wobble so prefetch direction doesn't flip
   return s - old;
 }
 
@@ -739,23 +744,87 @@ static bool goBack() {
 }
 
 // ------------------------------------------------------------------ input
-static float tx0, ty0, tly;
+static float tx0, ty0;
 static bool moved;
-static const int NS = 16;   // recent touch samples for fling velocity
+static const int NS = 32;   // recent touch samples (incl. batched history) for resampling + fling velocity
 static float sY[NS];
 static double sT[NS];
 static int sC;
 static void pushS(float y, double t) { sY[sC % NS] = y; sT[sC % NS] = t; sC++; }
+
+// Fling velocity (scroll px/s): least-squares slope over the last 80 ms of samples. Much steadier than
+// first-vs-last, which swings with whichever two events happen to bound the window.
 static float calcVel() {
-  if (sC < 2) return 0;
-  int last = (sC - 1) % NS, k = last, n = std::min(sC, NS);
-  for (int i = 1; i < n; i++) {
-    int j = (sC - 1 - i) % NS;
-    if (sT[last] - sT[j] > 0.1) break;
-    k = j;
+  int n = std::min(sC, NS);
+  if (n < 2) return 0;
+  double tl = sT[(sC - 1) % NS], st = 0, sy = 0, stt = 0, sty = 0, span = 0;
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    int k = (sC - 1 - i) % NS;
+    double dt = sT[k] - tl;
+    if (dt < -0.08) break;
+    st += dt; sy += sY[k]; stt += dt * dt; sty += dt * sY[k];
+    span = -dt;
+    m++;
   }
-  double dt = sT[last] - sT[k];
-  return dt > 0.005 ? -(float) ((sY[last] - sY[k]) / dt) : 0.f;
+  if (m < 2 || span < 0.005) return 0;
+  double den = m * stt - st * st;
+  if (den < 1e-9) return 0;
+  return -(float) ((m * sty - st * sy) / den);
+}
+
+// Finger y at time T (s). Touch events arrive at their own rate, unaligned with vsync; reading "the latest
+// event" at each frame makes the per-frame step uneven (visible judder). Interpolating the sample stream at a
+// fixed point relative to vsync gives an even step, like Android's own input resampling for Views.
+static float fingerAt(double T) {
+  int n = std::min(sC, NS);
+  if (n == 0) return ty0;
+  int newest = sC - 1;
+  double tN = sT[newest % NS];
+  float yN = sY[newest % NS];
+  if (T >= tN) {   // newer than the newest sample: extrapolate a little (max 8 ms)
+    for (int i = 1; i < n; i++) {
+      int k = (newest - i) % NS;
+      if (tN - sT[k] >= 0.003) {
+        float dt = (float) std::min(T - tN, 0.008);
+        return yN + (yN - sY[k]) / (float) (tN - sT[k]) * dt;
+      }
+    }
+    return yN;
+  }
+  for (int i = 1; i < n; i++) {
+    int a = (newest - i) % NS, b = (newest - i + 1) % NS;
+    if (sT[a] <= T) {
+      double span = sT[b] - sT[a];
+      float f = span > 1e-6 ? (float) ((T - sT[a]) / span) : 1.f;
+      return sY[a] + (sY[b] - sY[a]) * f;
+    }
+  }
+  return sY[(newest - (n - 1)) % NS];
+}
+
+// Drag state. Scrolling is applied once per frame from the resampled finger position (not in the event handler).
+static bool dragging;
+static float dragY, dragLag;
+
+static void dragStep(int64_t vsyncNs) {
+  if (!(touching && moved && view != VIEW && !ignoreScroll)) return;
+  float y = fingerAt(vsyncNs / 1e9 - kResampleLat);
+  float d = 0;
+  if (!dragging) {
+    // The finger already travelled the touch slop before we started. Owe that distance to the content and pay it
+    // back over a few frames: no 1-frame jump, and no permanent offset between finger and content.
+    dragging = true;
+    dragLag = ty0 - y;
+    dragY = y;
+  } else {
+    d = dragY - y;
+    dragY = y;
+  }
+  float c = dragLag * 0.3f;
+  dragLag -= c;
+  if (fabsf(dragLag) < 0.5f) { c += dragLag; dragLag = 0; }
+  scrollBy(d + c);
 }
 
 static void copyLog();
@@ -763,10 +832,10 @@ static void copyLog();
 static void tap(float x, float y) {
   if (kStats && statsT.t && x < statsT.w + 8.f * dp && y < statsT.h + 4.f * dp) { copyLog(); return; }
   if (view == LIST) {
-    int r = (int) floorf((y + listScroll) / rowH);
+    int r = (int) floorf((y + roundf(listScroll)) / rowH);
     if (r >= 0 && r < (int) folders.size()) { curFolder = r; view = GRID; gridScroll = 0; }
   } else if (view == GRID && curFolder < (int) folders.size()) {
-    int c = (int) (x / pitch), r = (int) floorf((y + gridScroll) / pitch);
+    int c = (int) (x / pitch), r = (int) floorf((y + roundf(gridScroll)) / pitch);
     int i = r * cols + c;
     if (c < cols && r >= 0 && i < (int) folders[curFolder].items.size()) {
       viewPos = i;
@@ -793,27 +862,40 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
     double t = AMotionEvent_getEventTime(e) / 1e9;
     if (action == AMOTION_EVENT_ACTION_DOWN) {
-      tx0 = x; ty0 = y; tly = y; vel = 0; moved = false; fling = false; touching = true; lastVs = 0; sC = 0; pushS(y, t);
-      float ed = 24 * dp;   // system gesture zones (back / home): never treat those touches as ours
+      stoppedFling = fling;   // this touch only caught a moving list: it must not also count as a tap
+      tx0 = x; ty0 = y; vel = 0; moved = false; fling = false; touching = true; lastVs = 0; sC = 0;
+      dragging = false; dragLag = 0;
+      pushS(y, t);
+      float ed = 24 * dp;   // system gesture zones (back / home): no taps or page swipes from there
       ignoreTouch = x < ed || x > curW - ed || y > curH - 32 * dp;
+      ignoreScroll = y > curH - 32 * dp;   // side strips may still scroll (vertical drag); the home-swipe zone may not
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
       if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) moved = true;
-      if (moved && view != VIEW && !ignoreTouch) {
-        scrollBy(-(y - tly));
-      }
       evMs = AMotionEvent_getEventTime(e) / 1e6;
-      tly = y;
+      // keep every batched sample, not just the newest: they feed resampling and the fling velocity
+      for (size_t h = 0, hn = AMotionEvent_getHistorySize(e); h < hn; h++)
+        pushS(AMotionEvent_getHistoricalY(e, 0, h), AMotionEvent_getHistoricalEventTime(e, h) / 1e9);
       pushS(y, t);
     } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
       touching = false;   // the system took the gesture (back/home swipe): do nothing
+      dragging = false;
     } else if (action == AMOTION_EVENT_ACTION_UP) {
       touching = false;
-      if (ignoreTouch) {}
-      else if (!moved) tap(x, y);
-      else if (view == VIEW) swipe(x, y);
-      else {
+      if (!moved) {
+        if (!ignoreTouch && !stoppedFling) tap(x, y);
+      } else if (view == VIEW) {
+        if (!ignoreTouch) swipe(x, y);
+      } else if (!ignoreScroll) {
         vel = calcVel();
-        if (sC > 0 && t - sT[(sC - 1) % NS] < 0.08 && fabsf(vel) > 150.f) { fling = true; flingT = nowMs(); }
+        float cap = kFlingMaxDp * dp;
+        vel = std::max(-cap, std::min(cap, vel));
+        bool go = sC > 0 && t - sT[(sC - 1) % NS] < 0.08 && fabsf(vel) > kFlingMinDp * dp;
+        if (!dragging || !go) {   // land exactly where the finger stopped (a fling continues from the drawn position)
+          scrollBy((dragging ? dragY : ty0) - y + dragLag);
+          dragLag = 0;
+        }
+        dragging = false;
+        if (go) { fling = true; flingT = nowMs(); }
       }
     }
     dirty = true;
@@ -947,29 +1029,30 @@ static void applyScan() {
   dirty = true;
 }
 
-static void drawCell(int idx, float x, float y, float s) {
+static void drawCell(int idx, float x, float y, float w, float h) {
   auto it = tex.find(imgs[idx].id);
-  if (it == tex.end()) { drawTex(grayTex, x, y, s, s); return; }
+  if (it == tex.end()) { drawTex(grayTex, x, y, w, h); return; }
   Tex& t = it->second;
   t.use = frameNo;
   float u0 = 0, v0 = 0, u1 = 1, v1 = 1;   // center-crop to a square
   if (t.w > t.h) { float k = (1.f - (float) t.h / t.w) * .5f; u0 = k; u1 = 1.f - k; }
   else if (t.h > t.w) { float k = (1.f - (float) t.w / t.h) * .5f; v0 = k; v1 = 1.f - k; }
   glBindTexture(GL_TEXTURE_2D, t.t);
-  quad(x, y, s, s, u0, v0, u1, v1);
+  quad(x, y, w, h, u0, v0, u1, v1);
 }
 
 static void drawList() {
   int n = (int) folders.size();
   if (!n) return;
-  int r0 = std::max(0, (int) floorf(listScroll / rowH));
-  int r1 = std::min(n - 1, (int) floorf((listScroll + curH) / rowH));
+  const float so = roundf(listScroll);   // whole-pixel scroll offset: everything moves rigidly, nothing shimmers
+  int r0 = std::max(0, (int) floorf(so / rowH));
+  int r1 = std::min(n - 1, (int) floorf((so + curH) / rowH));
   glEnable(GL_BLEND);
   for (int r = r0; r <= r1; r++) {
     auto it = names.find(r);
     if (it == names.end()) it = names.emplace(r, makeText(folders[r].name, 18 * dp)).first;
     const TextTex& t = it->second;
-    float y = roundf(r * rowH - listScroll);
+    float y = r * rowH - so;
     drawTex(t.t, roundf(16 * dp), roundf(y + (rowH - t.h) * .5f), (float) t.w, (float) t.h);
     drawTex(grayTex, 0, y + rowH - 1, (float) curW, 1);
   }
@@ -985,13 +1068,17 @@ static void drawGrid() {
   int n = (int) items.size();
   int rows = (n + cols - 1) / cols;
   if (!rows) return;
-  int r0 = std::max(0, (int) floorf(gridScroll / pitch));
-  int r1 = std::min(rows - 1, (int) floorf((gridScroll + curH) / pitch));
+  const float so = roundf(gridScroll);   // whole-pixel scroll offset
+  int r0 = std::max(0, (int) floorf(so / pitch));
+  int r1 = std::min(rows - 1, (int) floorf((so + curH) / pitch));
   for (int r = r0; r <= r1; r++) {
+    // Snap each cell's edges in content space (not screen space), so gaps stay constant while scrolling.
+    float y0 = roundf(r * pitch), y1 = roundf(r * pitch + cellSz);
     for (int c = 0; c < cols; c++) {
       int i = r * cols + c;
       if (i >= n) break;
-      drawCell(items[i], roundf(c * pitch), roundf(r * pitch - gridScroll), roundf(cellSz));
+      float x0 = roundf(c * pitch), x1 = roundf(c * pitch + cellSz);
+      drawCell(items[i], x0, y0 - so, x1 - x0, y1 - y0);
       wantImg(items[i]);
     }
   }
@@ -1140,15 +1227,21 @@ static void frame(int64_t vsyncNs) {
   if (view != LIST && curFolder >= (int) folders.size()) view = LIST;
   double pb = nowMs();
 
+  dragStep(vsyncNs);   // finger drag: scroll follows the resampled touch position
   if (fling) {
     double now = nowMs();
     double gap = lastVs ? (vsyncNs - lastVs) / 1e9 : 0;   // exact vsync-to-vsync time: no wake-up jitter
     float dt = (float) ((gap > 0 && gap < 0.034) ? gap : 1.0 / 60);
     flingT = now;
-    float want = vel * dt;
+    // Viscous decay with the exact per-frame integral (same distance at 60/90/120 Hz), plus extra drag at low
+    // speed so the tail settles instead of crawling.
+    float speed = fabsf(vel);
+    float k = kFlingFric + 4.f * std::max(0.f, 1.f - speed / (120.f * dp));
+    float e = expf(-k * dt);
+    float want = vel * (1.f - e) / k;
     float got = scrollBy(want);
-    vel *= expf(-2.5f * dt);
-    if (fabsf(vel) < 30.f || fabsf(got) < fabsf(want) * 0.5f) fling = false;
+    vel *= e;
+    if (fabsf(vel) < kStopDp * dp || fabsf(got) < fabsf(want) * 0.5f) fling = false;
     dirty = true;
   }
   if (!dirty) return;
