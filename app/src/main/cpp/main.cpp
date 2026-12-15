@@ -4,6 +4,7 @@
 #include <android/imagedecoder.h>
 #include <android/bitmap.h>
 #include <android/configuration.h>
+#include <android/native_window.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <jni.h>
@@ -440,6 +441,7 @@ static void initWindow(ANativeWindow* w) {
     if (ctx2 != EGL_NO_CONTEXT && pb != EGL_NO_SURFACE) upT = std::thread(uploader);
     else upState = 2;
   }
+  ANativeWindow_setFrameRate(w, 120.f, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);   // ask for the high refresh rate
   surf = eglCreateWindowSurface(dpy, cfg, w, nullptr);
   eglMakeCurrent(dpy, surf, surf, ctx);
   eglSwapInterval(dpy, 1);
@@ -841,13 +843,20 @@ static void drawMsg(const char* s) {
   glDisable(GL_BLEND);
 }
 
+static double period = 1000.0 / 60, lastDraw;   // display period (ms), time of previous drawn frame
+static int stN, stDrops, shN, shDrops;
+static double stWorst, shWorst;
+
 static void drawStats() {
   static double last;
   double now = nowMs();
   if (now - last > 1000) {
     last = now;
     char b[96];
-    snprintf(b, sizeof b, "1st thumb %.0f ms | cpu %.1f ms | tex %d", firstThumb, cpuAvg, (int) tex.size());
+    shN = stN; shWorst = stWorst; shDrops = stDrops;
+    stN = stDrops = 0; stWorst = 0;
+    snprintf(b, sizeof b, "1st %.0f | cpu %.1f | tex %d | %dfps worst %.0f drops %d",
+             firstThumb, cpuAvg, (int) tex.size(), shN, shWorst, shDrops);
     freeText(statsT);
     statsT = makeText(b, 12 * dp);
   }
@@ -874,7 +883,8 @@ static void frame() {
 
   if (fling) {
     double now = nowMs();
-    float dt = (float) std::min(0.05, (now - flingT) / 1000.0);
+    int n = std::min(3, std::max(1, (int) lround((now - lastDraw) / period)));   // whole display periods: no wake-up jitter
+    float dt = (float) (n * period / 1000.0);
     flingT = now;
     float want = vel * dt;
     float got = scrollBy(want);
@@ -885,6 +895,17 @@ static void frame() {
   if (!dirty) return;
   dirty = false;
   frameNo++;
+  {
+    double raw = t0 - lastDraw;
+    lastDraw = t0;
+    if (raw < 50) {
+      if (raw > 3 && raw < period * 0.75) period = raw;
+      else if (raw < period * 1.25) period = period * 0.97 + raw * 0.03;
+      stN++;
+      if (raw > stWorst) stWorst = raw;
+      if (raw > period * 1.5) stDrops++;
+    }
+  }
   if (view != VIEW) scrollBy(0);   // clamp (also after rotation / rescan)
 
   glViewport(0, 0, curW, curH);

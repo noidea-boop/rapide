@@ -34,15 +34,26 @@ jobs:
 
       - name: Build
         working-directory: ${{ env.PROJ }}
-        run: gradle --no-daemon assembleRelease
+        run: |
+          set -o pipefail
+          gradle --no-daemon assembleRelease 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      # Only runs when the build fails: short errors first, full log too.
+      - name: Collect logs
+        if: failure()
+        run: |
+          grep -E -A3 "error:|error \(|What went wrong|FAILED" build.log | head -n 120 > errors.txt || true
 
       - uses: actions/upload-artifact@v4
+        if: failure()
         with:
-          name: brute-gallery-apk
-          path: ${{ env.PROJ }}/app/build/outputs/apk/release/app-release.apk
+          name: build-logs
+          path: |
+            errors.txt
+            build.log
 
-      - name: Publish APK to Releases (direct download from phone)
-        continue-on-error: true
+      # Only runs when the build succeeds: direct, un-zipped APK link.
+      - name: Publish APK to Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
