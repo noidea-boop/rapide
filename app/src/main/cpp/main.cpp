@@ -155,7 +155,7 @@ static void logf(const char* fmt, ...) {
   vsnprintf(b + n, sizeof b - n, fmt, ap);
   va_end(ap);
   logQ.push_back(b);
-  if (logQ.size() > 90) logQ.pop_front();
+  if (logQ.size() > 400) logQ.pop_front();   // about 6 minutes of per-second stats lines, so startup lines (scan timing) are still there
 }
 
 // ------------------------------------------------------------------ utf
