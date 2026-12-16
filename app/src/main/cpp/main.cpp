@@ -936,6 +936,7 @@ static bool goBack() {
 // ------------------------------------------------------------------ input
 static float tx0, ty0, tlx, tly;
 static bool gestureZoom;   // gestureZoom: this touch sequence involved a pinch, so its lift-off is neither a tap nor a photo swipe
+static double pinchEndT;
 static float pinchDist, pinchRaw, panStartX;   // pinchRaw: zoom before the soft limits
 static float softZoom(float r) { return r > kMaxZoom ? kMaxZoom * powf(r / kMaxZoom, 0.35f) : r < 1.f ? powf(r, 0.35f) : r; }
 static float rawZoom(float z) { return z > kMaxZoom ? kMaxZoom * powf(z / kMaxZoom, 1.f / 0.35f) : z < 1.f ? powf(z, 1.f / 0.35f) : z; }
@@ -1005,7 +1006,7 @@ static void startBounce(float v, int64_t ns) {
   bounce = true; fling = false; vel = 0;
 }
 static void startFling(float v, int64_t upNs) {
-  if (v * carryVel > 0) v = std::min(std::max(v + carryVel, -16000.f * dp), 16000.f * dp);   // repeated flicks build up speed
+  if (v * carryVel > 0) v = std::copysign(std::min(std::hypot(v, carryVel), 16000.f * dp), v);   // add energy, not speed
   const float coeff = 0.015f * 9.80665f * 39.37f * 160.f * dp * 0.84f;   // 0.015 = ViewConfiguration friction, scaled to the screen density
   const float ref = coeff / 0.35f;
   flingDur = kDecel * 0.35f * powf(fabsf(v) / ref, 1.f / (kDecel - 1.f));
@@ -1159,7 +1160,7 @@ static void tsAdd(double t, float x0, float y0, float x1, float y1) {
 // What a finger position does: scroll the list or grid, pan a zoomed photo, or (two fingers) pinch.
 static void touchStep(float x, float y, float x1, float y1) {
   if (pinching) { pinchMoveXY(x, y, x1, y1); return; }
-  if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) {
+  if (!moved && std::hypot(x - tx0, y - ty0) > (view == VIEW && zoom > 1.001f ? 3 : 8) * dp) {
     moved = true;
     if (view == VIEW) { tlx = x; tly = y; }   // zoomed pan starts from here, like Android's own scrolling: no 8 dp jump in one frame
     else { tlx = x; tly = y; }                // lists too: no 8 dp jolt on the first frame
@@ -1173,8 +1174,8 @@ static void touchStep(float x, float y, float x1, float y1) {
     float fw, fh;
     if (fitSize(fw, fh)) {
       float mx = std::max(0.f, (fw * zoom - curW) * .5f), my = std::max(0.f, (fh * zoom - curH) * .5f);
-      panX = bandDrag(panX, x - tlx, -mx, mx, (float) curW);
-      panY = bandDrag(panY, y - tly, -my, my, (float) curH);
+      panX = mx > 0 ? bandDrag(panX, x - tlx, -mx, mx, (float) curW) : 0;
+      panY = my > 0 ? bandDrag(panY, y - tly, -my, my, (float) curH) : 0;
     }
   }
   tlx = x;
@@ -1218,7 +1219,8 @@ static void applyTouch(int64_t vsyncNs) {
     float f = (float) ((st - a.t) / (b.t - a.t));
     x0 = a.x0 + f * (b.x0 - a.x0); y0 = a.y0 + f * (b.y0 - a.y0);
     x1 = a.x1 + f * (b.x1 - a.x1); y1 = a.y1 + f * (b.y1 - a.y1);
-  } else {                    // nothing newer than the sample time: extrapolate a little from the last two
+  } else if (view != VIEW) {   // lists only: in the viewer a wrong guess shows as a step back (jiggle)
+                              // nothing newer than the sample time: extrapolate a little from the last two
     const TS& p = tsBuf[tsN - 2];
     double d = last.t - p.t;
     if (d >= 0.002 && d <= 0.020) {
@@ -1274,6 +1276,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
           tlx = AMotionEvent_getX(e, r);
           tly = AMotionEvent_getY(e, r);
           panStartX = panX;
+          pinchEndT = t;
           if (zoom < 1.f || zoom > kMaxZoom) startSettle();   // otherwise keep panning; edges spring back on lift
         }
       }
@@ -1291,7 +1294,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       else if (view == VIEW) {
         if (zoom > 1.001f) {   // zoomed: no photo change (zoom out first); the lift-off flicks the photo along
           pushS(x, y, t);
-          if (!zaSettle) startPanFling(-calcVel(sX), -calcVel(sY), AMotionEvent_getEventTime(e));   // calcVel is scroll direction, a pan follows the finger
+          if (!zaSettle) startPanFling(t - pinchEndT < 0.15 ? 0 : -calcVel(sX), t - pinchEndT < 0.15 ? 0 : -calcVel(sY), AMotionEvent_getEventTime(e));   // calcVel is scroll direction, a pan follows the finger
           float fw, fh, dx = x - tx0;
           if (!gestureZoom && !sideTouch && fitSize(fw, fh) && fabsf(dx) > curW * 0.25f && fabsf(dx) > 2 * fabsf(y - ty0)) {
             float mx = std::max(0.f, (fw * zoom - curW) * .5f);
@@ -1303,6 +1306,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       }
       else {
         pushS(x, y, t);   // the lift-off sample counts too: if the finger rested for 40 ms before lifting there is no fling
+        if (t - AMotionEvent_getDownTime(e) / 1e9 > 0.3) carryVel = 0;   // held too long: no build-up
         vel = std::min(std::max(calcVel(sY), -8000.f * dp), 8000.f * dp);
         if (fabsf(vel) >= 50 * dp) startFling(vel, AMotionEvent_getEventTime(e));
         else vel = 0;
