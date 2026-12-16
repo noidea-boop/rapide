@@ -37,7 +37,7 @@
 #endif
 
 // ------------------------------------------------------------------ tunables
-static const bool   kStats    = true;  // overlay: first-thumb time, cpu ms/frame, texture count
+static const bool   kStats    = true;  // overlay: first-thumb time, cpu ms/frame, texture count, and tap-to-copy log
 static const int    kThumb    = 320;   // thumbnail short side (px): about one cell at 3 columns on a 1080p screen
 static const int    kThumbMax = 1024;  // thumbnail long side cap (px)
 static const size_t kMaxTex   = 160;   // GPU thumbnail cache (textures): bigger thumbs, so fewer of them, same memory
@@ -289,26 +289,49 @@ static ScanRes scan(JNIEnv* e) {
   return out;
 }
 
-static void startScan() {
+// MediaStore's change counter for the main storage volume (API 30+): it only goes up when media is added, removed or
+// edited, and reading it is one cheap call. -1 = unknown (then we always scan).
+static int64_t lastGen = -1, pendingGen = -1;   // lastGen: generation of the library we hold; pendingGen: of the scan in flight (main thread only)
+static double scanMs;        // how long the last MediaStore query took on the scan thread (guarded by mu)
+static double scanStartMs;   // when the scan in flight was started (main thread only)
+static int64_t mediaGen() {
+  int64_t g = -1;
+  env->PushLocalFrame(16);
+  jclass mc = env->FindClass("android/provider/MediaStore");
+  jmethodID m = mc ? env->GetStaticMethodID(mc, "getGeneration", "(Landroid/content/Context;Ljava/lang/String;)J") : nullptr;
+  if (env->ExceptionCheck()) { env->ExceptionClear(); m = nullptr; }
+  if (m) {
+    g = env->CallStaticLongMethod(mc, m, act, env->NewStringUTF("external_primary"));
+    if (env->ExceptionCheck()) { env->ExceptionClear(); g = -1; }
+  }
+  env->PopLocalFrame(nullptr);
+  return g;
+}
+
+static bool startScan() {
   {
     std::lock_guard<std::mutex> lk(mu);
-    if (scanning) return;
+    if (scanning) return false;
     scanning = true;
   }
   std::thread([] {
     JNIEnv* e = nullptr;
     JavaVM* vm = app->activity->vm;
     vm->AttachCurrentThread(&e, nullptr);
+    double s0 = nowMs();
     ScanRes r = scan(e);
+    double sm = nowMs() - s0;
     vm->DetachCurrentThread();
     {
       std::lock_guard<std::mutex> lk(mu);
       scanRes = std::move(r);
+      scanMs = sm;
       scanReady = true;
       scanning = false;
     }
     ALooper_wake(mainLooper);
   }).detach();
+  return true;
 }
 
 // ------------------------------------------------------------------ GL helpers
@@ -1212,11 +1235,23 @@ static bool drain() {
 static void applyScan() {
   if (view != LIST) return;   // keep indices stable while a folder is open
   ScanRes r;
+  double queryMs;
   {
     std::lock_guard<std::mutex> lk(mu);
     if (!scanReady) return;
     r = std::move(scanRes);
+    queryMs = scanMs;
     scanReady = false;
+  }
+  logf("scan timing: MediaStore query %.0f ms, %.0f ms from start until applied (%zu rows)", queryMs, nowMs() - scanStartMs, r.imgs.size());
+  lastGen = pendingGen;   // the library we hold now matches this generation
+  bool same = r.imgs.size() == imgs.size();   // identical result: keep everything as it is (no list rebuild, no cache re-warm from zero)
+  for (size_t i = 0; same && i < imgs.size(); i++)
+    same = r.imgs[i].id == imgs[i].id && r.imgs[i].mt == imgs[i].mt && r.imgs[i].path == imgs[i].path;
+  if (same) {
+    logf("scan done: unchanged (%zu images)", imgs.size());
+    scanned = true;
+    return;
   }
   imgs = std::move(r.imgs);
   folders = std::move(r.folders);
@@ -1445,7 +1480,14 @@ static void frame(int64_t vsyncNs) {
   metrics();
 
   double pa = nowMs();
-  if (permitted && needScan) { needScan = false; startScan(); }
+  if (permitted && needScan) {
+    needScan = false;
+    double g0 = nowMs();
+    int64_t g = mediaGen();   // read before the scan starts, so a change during the scan triggers the next one
+    double gms = nowMs() - g0;
+    if (scanned && g >= 0 && g == lastGen) logf("scan skipped: media unchanged (gen %lld, check took %.1f ms)", (long long) g, gms);
+    else if (startScan()) { pendingGen = g; scanStartMs = nowMs(); }
+  }
   applyScan();
   if (drain()) dirty = true;
   if (view != LIST && curFolder >= (int) folders.size()) view = LIST;
