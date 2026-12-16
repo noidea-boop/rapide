@@ -134,6 +134,9 @@ static double zaT0;   // zoom glide start on the vsync clock (s); -1 = set from 
 static int pinchFr, pinchHeld;    // pinch diagnostics: frames drawn during a pinch / frames where no newer finger sample existed
 static double pinchWorst;         // pinch diagnostics: longest gap between two drawn frames during a pinch (ms)
 static bool pinching, zaSettle;                     // two fingers are on the photo / the zoom glide is a settle back into bounds
+static float pgx, pgy, pgz;       // pinch speed, smoothed: midpoint px/s (x, y) and d(ln zoom)/dt per s. Frozen when the pinch ends
+static double pgT = -1, curSt;    // pgT: sample time of the previous pinch step (-1 = none yet); curSt: sample time of the step being applied
+static bool zGlide;               // momentum after a pinch is running
 static float pinchX, pinchY;                         // midpoint of the two fingers
 static float sZ0, sZ1, sPx0, sPy0, sPx1, sPy1;       // settle: start and target zoom/pan
 static double lastTapT;         // time of the previous tap in the viewer (double-tap detection), 0 = none
@@ -904,7 +907,7 @@ static bool fitSize(float& fw, float& fh) {
 static void clampPan() {
   float fw, fh;
   if (!fitSize(fw, fh)) { zoom = 1; panX = panY = 0; return; }
-  if (pinching || zaSettle || panFling || (touching && moved)) {   // moving: may stretch past the bounds, springs back afterwards
+  if (pinching || zaSettle || panFling || zGlide || (touching && moved)) {   // moving: may stretch past the bounds, springs back afterwards
     zoom = std::min(std::max(zoom, kMinZoomFree), kMaxZoomFree);
     return;
   }
@@ -916,7 +919,7 @@ static void clampPan() {
 
 static void resetZoom() {
   zoom = 1; panX = panY = 0;
-  panFling = zAnim = zaSettle = false;
+  panFling = zAnim = zaSettle = zGlide = false;
   lastTapT = 0;
   if (hiT.t) trashTex(hiT.t);
   hiT = FTex{0, 0, 0, 0};
@@ -1167,6 +1170,57 @@ static bool stepAxis(Axis& a, float& pan, float p0, float travel, float m, float
   return fabsf(x) < .5f && fabsf(v) < 20.f * dp;
 }
 
+// ---- momentum after a pinch: the photo keeps zooming and drifting with the speed the fingers had when they lifted, then
+// slows down. Incremental (per frame, on the vsync clock) because zoom and drift act together around a focal point that
+// itself moves. An edge takes away the speed into it and the photo eases back; zoom stops at 1x and at kMaxZoom.
+static float gvx, gvy, gvz, gfx, gfy;   // speeds (px/s, px/s, d(ln zoom)/dt per s) and the focal point (screen px)
+static int64_t gLastNs;
+static bool startPinchGlide() {
+  float fw, fh;
+  if (!fitSize(fw, fh) || zoom < 1.f || zoom > kMaxZoom) return false;   // out of range: the settle glide handles it
+  float vx = pgx, vy = pgy, vz = std::min(std::max(pgz, -4.f), 4.f);
+  float v = std::hypot(vx, vy);
+  if (v < 40 * dp && fabsf(vz) < 0.12f) return false;   // fingers were (almost) still
+  if (v > 6000 * dp) { vx *= 6000 * dp / v; vy *= 6000 * dp / v; }
+  gvx = vx; gvy = vy; gvz = vz;
+  gfx = pinchX; gfy = pinchY;
+  gLastNs = 0;
+  panFling = zAnim = zaSettle = false;
+  zGlide = true;
+  dirty = true;
+  logf("pinch glide: drift %.0f px/s, zoom %.2f /s", v, vz);
+  return true;
+}
+
+static void stepGlide(int64_t ns, float fw, float fh) {
+  const double dt0 = gLastNs ? (ns - gLastNs) * 1e-9 : 0;
+  gLastNs = ns;
+  if (dt0 <= 0) return;   // the first frame only records the time
+  const float dt = (float) std::min(dt0, 0.05);
+  const float z0 = zoom, want = z0 * expf(gvz * dt), z1 = std::min(std::max(want, 1.f), kMaxZoom);
+  if (z1 != want) gvz = 0;   // reached a zoom limit
+  const float k = z1 / z0, cx = curW * .5f, cy = curH * .5f;
+  const float nfx = gfx + gvx * dt, nfy = gfy + gvy * dt;
+  panX = (nfx - cx) - (gfx - cx - panX) * k;
+  panY = (nfy - cy) - (gfy - cy - panY) * k;
+  gfx = nfx; gfy = nfy; zoom = z1;
+  const float mx = std::max(0.f, (fw * zoom - curW) * .5f), my = std::max(0.f, (fh * zoom - curH) * .5f);
+  const float pull = expf(-kSpringW * dt);
+  bool out = false;
+  auto edge = [&](float& p, float m, float& v) {   // past an edge: the speed into it is lost and the photo eases back in
+    const float lim = std::min(std::max(p, -m), m);
+    if (p == lim) return;
+    if ((p > lim && v > 0) || (p < lim && v < 0)) v = 0;
+    p = lim + (p - lim) * pull;
+    if (fabsf(p - lim) > .5f) out = true;
+  };
+  edge(panX, mx, gvx);
+  edge(panY, my, gvy);
+  gvx *= expf(-4.f * dt); gvy *= expf(-4.f * dt); gvz *= expf(-6.f * dt);
+  if (!out && std::hypot(gvx, gvy) < 20 * dp && fabsf(gvz) < 0.04f) { zGlide = false; clampPan(); }
+  dirty = true;
+}
+
 static void copyLog();
 
 static void tap(float x, float y) {
@@ -1212,8 +1266,9 @@ static bool startPinch(AInputEvent* e, int skip) {
     if (a < 0) a = i; else b = i;
   }
   sC = 0;   // old finger samples belong to a different gesture
-  panFling = zAnim = zaSettle = false;
-  if (b < 0) { pinching = false; return false; }
+  panFling = zAnim = zaSettle = zGlide = false;
+  if (b < 0) { pinching = false; return false; }   // (the pinch speed in pgx.. is kept: a glide may use it)
+  pgx = pgy = pgz = 0; pgT = -1;
   float x0 = AMotionEvent_getX(e, a), y0 = AMotionEvent_getY(e, a), x1 = AMotionEvent_getX(e, b), y1 = AMotionEvent_getY(e, b);
   pinchX = (x0 + x1) * .5f;
   pinchY = (y0 + y1) * .5f;
@@ -1241,6 +1296,14 @@ static void pinchMoveXY(float x0, float y0, float x1, float y1) {
   float k = zoom / z0, cx = curW * .5f, cy = curH * .5f;
   panX = (mx - cx) - (pinchX - cx - panX) * k;
   panY = (my - cy) - (pinchY - cy - panY) * k;
+  if (pgT >= 0) {   // speed of the midpoint and of the zoom, smoothed over a few frames: what the photo keeps when the fingers lift
+    const double dt = curSt - pgT;
+    if (dt > 0.003 && dt < 0.06) {
+      const float a = 0.4f, ivx = (float) ((mx - pinchX) / dt), ivy = (float) ((my - pinchY) / dt), ivz = (float) (logf(zoom / z0) / dt);
+      pgx += (ivx - pgx) * a; pgy += (ivy - pgy) * a; pgz += (ivz - pgz) * a;
+      pgT = curSt;
+    } else if (dt >= 0.06) { pgx = pgy = pgz = 0; pgT = curSt; }
+  } else pgT = curSt;
   pinchX = mx; pinchY = my; pinchDist = dist;
   clampPan();
 }
@@ -1348,6 +1411,7 @@ static void applyTouch(int64_t vsyncNs) {
     }
   }
   if (pinching) { pinchFr++; if (tsN > 1 && st >= last.t) pinchHeld++; }   // held: the newest finger sample is older than this frame
+  curSt = st;
   touchStep(x0, y0, x1, y1);
 }
 
@@ -1360,7 +1424,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     if (action == AMOTION_EVENT_ACTION_DOWN) {
       tx0 = x; ty0 = y; tlx = x; tly = y; vel = 0; moved = false; touching = true;
       pinching = false; gestureZoom = false;
-      panFling = false; zAnim = false; zaSettle = false;   // a touch catches a gliding photo
+      panFling = false; zAnim = false; zaSettle = false; zGlide = false;   // a touch catches a gliding photo
       carryVel = fling ? vel : 0; panStartX = panX;
       caught = fling || (bounce && fabsf((view == LIST ? listScroll : gridScroll) - bEdge) > 8 * dp);
       bounce = false;   // touching a moving list stops it, and that touch must not open a photo
@@ -1412,7 +1476,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       else if (view == VIEW) {
         if (zoom > 1.001f) {   // zoomed: no photo change (zoom out first); the lift-off flicks the photo along
           pushS(x, y, t);
-          if (!zaSettle) startPanFling(t - pinchEndT < 0.15 ? 0 : -calcVel(sX), t - pinchEndT < 0.15 ? 0 : -calcVel(sY), AMotionEvent_getEventTime(e));   // calcVel is scroll direction, a pan follows the finger
+          if (!zaSettle && !(t - pinchEndT < 0.15 && startPinchGlide())) startPanFling(t - pinchEndT < 0.15 ? 0 : -calcVel(sX), t - pinchEndT < 0.15 ? 0 : -calcVel(sY), AMotionEvent_getEventTime(e));   // calcVel is scroll direction, a pan follows the finger
           float fw, fh, dx = x - tx0;
           if (!gestureZoom && !sideTouch && fitSize(fw, fh) && fabsf(dx) > curW * 0.25f && fabsf(dx) > 2 * fabsf(y - ty0)) {
             float mx = std::max(0.f, (fw * zoom - curW) * .5f);
@@ -1431,7 +1495,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       }
     }
     if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL) {   // never rest out of bounds
-      if (view == VIEW) { if (!zAnim && !panFling) startSettle(); }
+      if (view == VIEW) { if (!zAnim && !panFling && !zGlide) startSettle(); }
       else {
         float sc = (view == LIST) ? listScroll : gridScroll;
         if (sc < 0 || sc > maxScroll()) startBounce(fling ? vel : 0, AMotionEvent_getEventTime(e));
@@ -1698,7 +1762,7 @@ static void drawView() {
   bool fit = fitSize(fw, fh);      // size at zoom 1, from the screen-sized texture: the same for every texture of this photo
   // While a finger is moving the photo or a glide is running, nothing may change under it: the hi-res decode + GPU upload
   // and the swap to the other texture (different filtering, so the picture visibly pops) wait until the gesture is over.
-  const bool busy = pinching || zAnim || panFling || (touching && moved);
+  const bool busy = pinching || zAnim || panFling || zGlide || (touching && moved);
   if (zoom > 1.001f) {
     if (!busy) requestHi();
     // Sharper decode as soon as it arrives (once the gesture is over). Without mipmaps a texture shown much smaller than
@@ -1817,7 +1881,7 @@ static void drawStats() {
   }
   // Native bitmap font: a few tens of microseconds and no Java objects. It still waits for a gesture to end, so a
   // texture upload can never land inside a frame of a slow pan or zoom; the on-screen text only lags during a gesture.
-  if (stale && (!statsT.t || !(touching || fling || panFling || zAnim))) {
+  if (stale && (!statsT.t || !(touching || fling || panFling || zAnim || zGlide))) {
     statsT = makeTextNative(b, std::max(1, (int) lroundf(dp * 0.8f)), statsT.t);   // native: no JNI, no Java garbage
     stale = false;
   }
@@ -1889,6 +1953,7 @@ static void frame(int64_t vsyncNs) {
   } else {
     panFling = false;
   }
+  if (zGlide && view == VIEW && fitSize(fw, fh)) stepGlide(vsyncNs, fw, fh); else zGlide = false;
   if (zAnim && view == VIEW) stepZoomAnim(vsyncNs); else zAnim = false;
   if (!dirty) return;
   dirty = false;
@@ -1933,7 +1998,7 @@ static void frame(int64_t vsyncNs) {
   double pe = nowMs();
   eglSwapBuffers(dpy, surf);
   pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pStat = pe - ps; pSwap = nowMs() - pe;
-  if (touching || fling || bounce || panFling || zAnim) dirty = true;   // keep frames continuous while dragging/flinging/gliding
+  if (touching || fling || bounce || panFling || zAnim || zGlide) dirty = true;   // keep frames continuous while dragging/flinging/gliding
 }
 
 static void onVsync(int64_t ns, void*) {
