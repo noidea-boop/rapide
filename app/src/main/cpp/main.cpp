@@ -44,6 +44,8 @@ static const size_t kMaxTex   = 160;   // GPU thumbnail cache (textures): bigger
 static const int    kWorkers  = 3;     // decode threads
 static const size_t kDoneCap  = 24;    // decoded-but-not-uploaded cap
 static const int    kWarm     = 12;    // folder list: pre-decode this many thumbs per visible folder
+static const float  kMaxZoom  = 8.f;   // viewer: pinch zoom limit (multiple of the fit-to-screen size)
+static const int64_t kHi      = 1LL << 62;   // tag on an id: this decode is the high-resolution one for zooming
 
 static double nowMs() {
   timespec ts;
@@ -114,6 +116,11 @@ static std::unordered_map<int64_t, FTex> fulls;      // main thread only
 static std::unordered_map<int64_t, int> fullPos;
 static double fullReqT;
 static int viewDir = 1;
+// viewer zoom: zoom = multiple of the fit-to-screen size, pan = offset of the image centre from the screen centre (px)
+static float zoom = 1, panX, panY;
+static FTex hiT{0, 0, 0, 0};     // high-resolution decode of the current photo, used while zoomed (main thread only)
+static int64_t hiReqId = -1;     // photo the hi-res decode was already requested for
+static int hiCap = 4096;         // long-side cap of the hi-res decode (lowered to GL_MAX_TEXTURE_SIZE if smaller)
 static std::atomic<int64_t> fdN{0}, fdUs{0}, fdMaxUs{0};
 static uint32_t frameNo;
 static std::unordered_map<int64_t, Tex> tex;
@@ -351,6 +358,9 @@ static void initGL() {
   grayTex = newTex();
   const uint8_t g[4] = {42, 42, 42, 255};
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, g);
+  GLint mt = 0;
+  glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mt);
+  if (mt > 0 && mt < hiCap) hiCap = mt;
 }
 
 static void quad(float x, float y, float w, float h, float u0 = 0, float v0 = 0, float u1 = 1, float v1 = 1) {
@@ -418,7 +428,13 @@ static void clearNames() {
 // ------------------------------------------------------------------ upload thread
 static void processUp(Res& r, std::vector<Rdy>& out) {
   Rdy o{r.id, 0, r.w, r.h, r.full};
-  if (r.w > 0) o.t = upload(r, 0);
+  if (r.w > 0) {
+    o.t = upload(r, 0);
+    if (r.id & kHi) {   // hi-res zoom texture: mipmaps, so it still looks right when shown smaller than its size
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+      glGenerateMipmap(GL_TEXTURE_2D);
+    }
+  }
   out.push_back(o);
   std::vector<uint8_t>().swap(r.px);
 }
@@ -715,8 +731,58 @@ static float scrollBy(float d) {
 
 static int64_t viewId() { return imgs[folders[curFolder].items[viewPos]].id; }
 
+// Size of the current photo when it fits the screen (zoom 1). False while no texture exists yet.
+static bool fitSize(float& fw, float& fh) {
+  if (view != VIEW || curFolder >= (int) folders.size() || curW <= 0 || curH <= 0) return false;
+  const auto& items = folders[curFolder].items;
+  if (viewPos < 0 || viewPos >= (int) items.size()) return false;
+  int64_t id = imgs[items[viewPos]].id;
+  int w = 0, h = 0;
+  auto fi = fulls.find(id);
+  if (fi != fulls.end()) { w = fi->second.w; h = fi->second.h; }
+  else { auto it = tex.find(id); if (it != tex.end()) { w = it->second.w; h = it->second.h; } }
+  if (w <= 0 || h <= 0) return false;
+  float s = std::min((float) curW / w, (float) curH / h);
+  fw = w * s;
+  fh = h * s;
+  return true;
+}
+
+// Keep the zoomed photo covering the screen: no panning past its edges; centred on an axis where it is smaller than the screen.
+static void clampPan() {
+  float fw, fh;
+  if (!fitSize(fw, fh)) { zoom = 1; panX = panY = 0; return; }
+  zoom = std::min(std::max(zoom, 1.f), kMaxZoom);
+  float mx = std::max(0.f, (fw * zoom - curW) * .5f), my = std::max(0.f, (fh * zoom - curH) * .5f);
+  panX = std::min(std::max(panX, -mx), mx);
+  panY = std::min(std::max(panY, -my), my);
+}
+
+static void resetZoom() {
+  zoom = 1; panX = panY = 0;
+  if (hiT.t) trashTex(hiT.t);
+  hiT = FTex{0, 0, 0, 0};
+  hiReqId = -1;
+}
+
+// Zoomed in: the screen-sized decode is too soft, so ask once for a big one (long side up to hiCap) of the current photo.
+static void requestHi() {
+  const auto& items = folders[curFolder].items;
+  if (viewPos < 0 || viewPos >= (int) items.size()) return;
+  const Img& m = imgs[items[viewPos]];
+  if (hiReqId == m.id) return;
+  hiReqId = m.id;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (fullPending.count(m.id | kHi)) return;
+    fullQ.push_front(FullReq{m.id | kHi, m.path, hiCap, hiCap});
+  }
+  cv.notify_all();
+}
+
 // Ask for the current photo and its neighbours at screen size (current first, then the swipe direction).
 static void requestFull() {
+  resetZoom();   // every newly shown photo starts fitted to the screen
   const auto& items = folders[curFolder].items;
   const int n = (int) items.size();
   static const int order[5] = {0, 1, -1, 2, -2};
@@ -742,6 +808,7 @@ static void requestFull() {
 }
 
 static void clearFulls() {
+  resetZoom();
   for (auto& kv : fulls) trashTex(kv.second.t);
   fulls.clear();
   fullPos.clear();
@@ -756,8 +823,10 @@ static bool goBack() {
 }
 
 // ------------------------------------------------------------------ input
-static float tx0, ty0, tly;
+static float tx0, ty0, tlx, tly;
 static bool moved;
+static bool pinching, gestureZoom;   // gestureZoom: this touch sequence involved a pinch, so its lift-off is neither a tap nor a photo swipe
+static float pinchX, pinchY, pinchDist;
 // Velocity tracking the way Android does it (VelocityTracker, default LSQ2 strategy): fit a parabola
 // y(t) = c0 + c1*t + c2*t^2 to the touch samples of the last 100 ms (t = 0 at the newest sample) and take
 // c1, the slope at the newest sample, as the finger speed. A plain average over 100 ms reads too low for a
@@ -856,6 +925,39 @@ static void swipe(float x, float y) {
   }
 }
 
+// Two-finger gesture in the viewer. Uses the first two pointers still down (skip = index of a pointer that was
+// just lifted, or -1). Returns false when fewer than two remain.
+static bool startPinch(AInputEvent* e, int skip) {
+  int n = (int) AMotionEvent_getPointerCount(e), a = -1, b = -1;
+  for (int i = 0; i < n && b < 0; i++) {
+    if (i == skip) continue;
+    if (a < 0) a = i; else b = i;
+  }
+  if (b < 0) { pinching = false; return false; }
+  float x0 = AMotionEvent_getX(e, a), y0 = AMotionEvent_getY(e, a), x1 = AMotionEvent_getX(e, b), y1 = AMotionEvent_getY(e, b);
+  pinchX = (x0 + x1) * .5f;
+  pinchY = (y0 + y1) * .5f;
+  pinchDist = std::hypot(x1 - x0, y1 - y0);
+  pinching = true;
+  gestureZoom = true;
+  moved = true;
+  return true;
+}
+
+// Zoom by the change in finger distance, keeping the image point under the fingers' midpoint under the midpoint
+// (which also pans when the midpoint moves).
+static void pinchMove(AInputEvent* e) {
+  float x0 = AMotionEvent_getX(e, 0), y0 = AMotionEvent_getY(e, 0), x1 = AMotionEvent_getX(e, 1), y1 = AMotionEvent_getY(e, 1);
+  float mx = (x0 + x1) * .5f, my = (y0 + y1) * .5f, dist = std::hypot(x1 - x0, y1 - y0);
+  float z0 = zoom;
+  if (pinchDist > 1.f && dist > 1.f) zoom = std::min(std::max(zoom * dist / pinchDist, 1.f), kMaxZoom);
+  float k = zoom / z0, cx = curW * .5f, cy = curH * .5f;
+  panX = (mx - cx) - (pinchX - cx - panX) * k;
+  panY = (my - cy) - (pinchY - cy - panY) * k;
+  pinchX = mx; pinchY = my; pinchDist = dist;
+  clampPan();
+}
+
 static int32_t onInput(android_app*, AInputEvent* e) {
   int type = AInputEvent_getType(e);
   if (type == AINPUT_EVENT_TYPE_MOTION) {
@@ -863,29 +965,50 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
     double t = AMotionEvent_getEventTime(e) / 1e9;
     if (action == AMOTION_EVENT_ACTION_DOWN) {
-      tx0 = x; ty0 = y; tly = y; vel = 0; moved = false; touching = true;
+      tx0 = x; ty0 = y; tlx = x; tly = y; vel = 0; moved = false; touching = true;
+      pinching = false; gestureZoom = false;
       caught = fling;   // touching a moving list stops it, and that touch must not open a photo
       fling = false; lastVs = 0; sC = 0; pushS(y, t);
       float ed = 24 * dp;   // system gesture zones (back / home)
       sideTouch = x < ed || x > curW - ed;   // side edge: no taps or photo swipes, but vertical scrolling still works
       ignoreTouch = y > curH - 32 * dp;      // bottom edge (home gesture): ignore completely
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
-      if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) { moved = true; tly = ty0; }   // scroll from where the finger went down: the slop distance is not lost
+      if (pinching && AMotionEvent_getPointerCount(e) >= 2) { pinchMove(e); dirty = true; return 1; }
+      if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) { moved = true; tlx = tx0; tly = ty0; }   // scroll from where the finger went down: the slop distance is not lost
       if (moved && view != VIEW && !ignoreTouch) {
         scrollBy(-(y - tly));
       }
+      if (moved && view == VIEW && zoom > 1.001f && !ignoreTouch) {   // zoomed in: one finger pans the photo
+        panX += x - tlx;
+        panY += y - tly;
+        clampPan();
+      }
       evMs = AMotionEvent_getEventTime(e) / 1e6;
+      tlx = x;
       tly = y;
       for (size_t h = 0, hn = AMotionEvent_getHistorySize(e); h < hn; h++)   // every sample since the last event: better fling velocity
         pushS(AMotionEvent_getHistoricalY(e, 0, h), AMotionEvent_getHistoricalEventTime(e, h) / 1e9);
       pushS(y, t);
+    } else if (action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
+      if (view == VIEW && !ignoreTouch) startPinch(e, -1);
+    } else if (action == AMOTION_EVENT_ACTION_POINTER_UP) {
+      if (pinching) {
+        int up = (int) ((AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+        if (!startPinch(e, up)) {   // one finger left: it carries on as a pan, from where it is now (no jump)
+          int r = up == 0 ? 1 : 0;
+          tlx = AMotionEvent_getX(e, r);
+          tly = AMotionEvent_getY(e, r);
+        }
+      }
     } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
+      pinching = false;
       touching = false;   // the system took the gesture (back/home swipe): do nothing
     } else if (action == AMOTION_EVENT_ACTION_UP) {
       touching = false;
+      pinching = false;
       if (ignoreTouch) {}
       else if (!moved) { if (!sideTouch && !caught) tap(x, y); }
-      else if (view == VIEW) { if (!sideTouch) swipe(x, y); }
+      else if (view == VIEW) { if (!sideTouch && !gestureZoom && zoom <= 1.001f) swipe(x, y); }   // zoomed: no photo change, zoom out first
       else {
         pushS(y, t);   // the lift-off sample counts too: if the finger rested for 40 ms before lifting there is no fling
         vel = std::min(std::max(calcVel(), -8000.f * dp), 8000.f * dp);
@@ -957,6 +1080,18 @@ static bool drain() {
   }
   bool changed = false;
   for (Rdy& o : rd) {
+    if (o.full && (o.id & kHi)) {   // hi-res decode for zooming: keep only if it is still the photo on screen
+      int64_t rid = o.id & ~kHi;
+      if (o.t && view == VIEW && curFolder < (int) folders.size() && rid == viewId()) {
+        if (hiT.t) trashTex(hiT.t);
+        hiT = FTex{o.t, o.w, o.h, 0};
+        logf("viewer: hi-res %dx%d ready", o.w, o.h);
+        changed = true;
+      } else {
+        trashTex(o.t);
+      }
+      continue;
+    }
     if (o.full) {
       auto pi = fullPos.find(o.id);
       if (o.t && view == VIEW && curFolder < (int) folders.size() && pi != fullPos.end()) {
@@ -1109,10 +1244,15 @@ static void drawView() {
     auto it = tex.find(id);
     if (it != tex.end()) { t = it->second.t; w = it->second.w; h = it->second.h; it->second.use = frameNo; }
   }
+  clampPan();   // also after rotation or when the texture changes
+  if (zoom > 1.001f) {
+    requestHi();
+    if (hiT.t && hiReqId == id) { t = hiT.t; w = hiT.w; h = hiT.h; }   // sharper decode as soon as it arrives
+  }
   if (t && w > 0 && h > 0) {
-    float s = std::min((float) curW / w, (float) curH / h);
+    float s = std::min((float) curW / w, (float) curH / h) * zoom;
     float dw = w * s, dh = h * s;
-    drawTex(t, (curW - dw) * .5f, (curH - dh) * .5f, dw, dh);
+    drawTex(t, curW * .5f + panX - dw * .5f, curH * .5f + panY - dh * .5f, dw, dh);
   }
   wantImg(idx);
   if (viewPos + 1 < (int) items.size()) wantImg(items[viewPos + 1]);
