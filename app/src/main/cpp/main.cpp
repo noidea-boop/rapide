@@ -68,6 +68,7 @@ struct FullReq { int64_t id = 0; std::string path; int w = 0, h = 0; };
 struct FTex { GLuint t; int w, h, pos; };   // screen-sized decode of one photo, pos = index in its folder
 struct Tex { GLuint t; int w, h; uint32_t use; };
 struct TextTex { GLuint t = 0; int w = 0, h = 0; };
+struct NamePx { int w = 0, h = 0; std::vector<uint8_t> px; };   // text rendered to premultiplied RGBA, tightly packed
 
 static android_app* app;
 static JNIEnv* env;            // main thread only
@@ -139,7 +140,9 @@ static std::atomic<int64_t> fdN{0}, fdUs{0}, fdMaxUs{0};
 static uint32_t frameNo;
 static std::unordered_map<int64_t, Tex> tex;
 static std::unordered_set<int64_t> failed;
-static std::unordered_map<std::string, TextTex> names;   // folder name -> text texture
+static std::unordered_map<std::string, TextTex> names;   // folder name -> text texture (main thread only)
+static std::unordered_map<std::string, NamePx> namePx;   // folder name -> pixels rendered by the scan thread, not uploaded yet (guarded by mu)
+static std::atomic<bool> namesPending{false};   // the scan thread is still rendering folder names
 static TextTex statsT, msgT;
 static std::string msgS;
 static std::vector<int> wantIdx;
@@ -314,6 +317,8 @@ static int64_t mediaGen() {
   return g;
 }
 
+static bool renderTextPixels(JNIEnv* e, const std::string& utf8, float px, NamePx& out);
+
 static bool startScan() {
   {
     std::lock_guard<std::mutex> lk(mu);
@@ -327,7 +332,10 @@ static bool startScan() {
     double s0 = nowMs();
     ScanRes r = scan(e);
     double sm = nowMs() - s0;
-    vm->DetachCurrentThread();
+    std::vector<std::string> todo;   // folder names to render after the result is handed over
+    todo.reserve(r.folders.size());
+    for (const Folder& f : r.folders) todo.push_back(f.name);
+    namesPending = true;
     {
       std::lock_guard<std::mutex> lk(mu);
       scanRes = std::move(r);
@@ -336,6 +344,21 @@ static bool startScan() {
       scanning = false;
     }
     ALooper_wake(mainLooper);
+    // Folder names are rendered here, off the main thread, in list order; drawList only uploads the finished pixels.
+    // (Rendering them on the main thread through JNI is what used to cost a hitch per new row while scrolling.)
+    for (const std::string& nm : todo) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (namePx.count(nm)) continue;
+      }
+      NamePx np;
+      if (!renderTextPixels(e, nm, 18 * dp, np)) continue;
+      std::lock_guard<std::mutex> lk(mu);
+      namePx.emplace(nm, std::move(np));
+    }
+    namesPending = false;
+    ALooper_wake(mainLooper);   // rows that were waiting for a name can be drawn now
+    vm->DetachCurrentThread();
   }).detach();
   return true;
 }
@@ -412,45 +435,61 @@ static void drawTex(GLuint t, float x, float y, float w, float h) {
   quad(x, y, w, h);
 }
 
-// Text via android.graphics (system fonts, fallbacks, emoji for free), uploaded as a texture.
-static TextTex makeText(const std::string& utf8, float px) {
-  TextTex r;
-  env->PushLocalFrame(32);
+// Text via android.graphics (system fonts, fallbacks, emoji for free).
+// renderTextPixels needs only a JNIEnv, so it can run on any attached thread: folder names are rendered on the scan
+// thread right after a scan, and the main thread then only uploads the finished pixels (see names / namePx).
+static bool renderTextPixels(JNIEnv* e, const std::string& utf8, float px, NamePx& out) {
+  bool ok = false;
+  e->PushLocalFrame(32);
   std::u16string u = toUtf16(utf8);
-  jstring js = env->NewString((const jchar*) u.data(), (jsize) u.size());
-  jclass pc = env->FindClass("android/graphics/Paint");
-  jobject p = env->NewObject(pc, env->GetMethodID(pc, "<init>", "(I)V"), 1);   // ANTI_ALIAS_FLAG
-  env->CallVoidMethod(p, env->GetMethodID(pc, "setTextSize", "(F)V"), px);
-  env->CallVoidMethod(p, env->GetMethodID(pc, "setColor", "(I)V"), (jint) 0xFFFFFFFF);
-  float tw = env->CallFloatMethod(p, env->GetMethodID(pc, "measureText", "(Ljava/lang/String;)F"), js);
-  float asc = env->CallFloatMethod(p, env->GetMethodID(pc, "ascent", "()F"));
-  float desc = env->CallFloatMethod(p, env->GetMethodID(pc, "descent", "()F"));
+  jstring js = e->NewString((const jchar*) u.data(), (jsize) u.size());
+  jclass pc = e->FindClass("android/graphics/Paint");
+  jobject p = e->NewObject(pc, e->GetMethodID(pc, "<init>", "(I)V"), 1);   // ANTI_ALIAS_FLAG
+  e->CallVoidMethod(p, e->GetMethodID(pc, "setTextSize", "(F)V"), px);
+  e->CallVoidMethod(p, e->GetMethodID(pc, "setColor", "(I)V"), (jint) 0xFFFFFFFF);
+  float tw = e->CallFloatMethod(p, e->GetMethodID(pc, "measureText", "(Ljava/lang/String;)F"), js);
+  float asc = e->CallFloatMethod(p, e->GetMethodID(pc, "ascent", "()F"));
+  float desc = e->CallFloatMethod(p, e->GetMethodID(pc, "descent", "()F"));
   int w = std::max(1, std::min(4096, (int) ceilf(tw) + 2));
   int h = std::max(1, (int) ceilf(desc - asc) + 2);
-  jclass bc = env->FindClass("android/graphics/Bitmap");
-  jclass cc = env->FindClass("android/graphics/Bitmap$Config");
-  jobject conf = env->GetStaticObjectField(cc, env->GetStaticFieldID(cc, "ARGB_8888", "Landroid/graphics/Bitmap$Config;"));
-  jobject bmp = env->CallStaticObjectMethod(bc,
-      env->GetStaticMethodID(bc, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"), w, h, conf);
-  jclass cvc = env->FindClass("android/graphics/Canvas");
-  jobject cv_ = env->NewObject(cvc, env->GetMethodID(cvc, "<init>", "(Landroid/graphics/Bitmap;)V"), bmp);
-  env->CallVoidMethod(cv_, env->GetMethodID(cvc, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
-                      js, 1.0f, 1.0f - asc, p);
+  jclass bc = e->FindClass("android/graphics/Bitmap");
+  jclass cc = e->FindClass("android/graphics/Bitmap$Config");
+  jobject conf = e->GetStaticObjectField(cc, e->GetStaticFieldID(cc, "ARGB_8888", "Landroid/graphics/Bitmap$Config;"));
+  jobject bmp = e->CallStaticObjectMethod(bc,
+      e->GetStaticMethodID(bc, "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"), w, h, conf);
+  jclass cvc = e->FindClass("android/graphics/Canvas");
+  jobject cv_ = e->NewObject(cvc, e->GetMethodID(cvc, "<init>", "(Landroid/graphics/Bitmap;)V"), bmp);
+  e->CallVoidMethod(cv_, e->GetMethodID(cvc, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
+                    js, 1.0f, 1.0f - asc, p);
   AndroidBitmapInfo bi;
   void* pix = nullptr;
-  if (AndroidBitmap_getInfo(env, bmp, &bi) == 0 && AndroidBitmap_lockPixels(env, bmp, &pix) == 0) {
-    r.t = newTex();
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, bi.stride / 4);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pix);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    AndroidBitmap_unlockPixels(env, bmp);
-    r.w = w;
-    r.h = h;
+  if (AndroidBitmap_getInfo(e, bmp, &bi) == 0 && AndroidBitmap_lockPixels(e, bmp, &pix) == 0) {
+    out.w = w;
+    out.h = h;
+    out.px.resize((size_t) w * h * 4);
+    for (int y = 0; y < h; y++) memcpy(out.px.data() + (size_t) y * w * 4, (const uint8_t*) pix + (size_t) y * bi.stride, (size_t) w * 4);
+    AndroidBitmap_unlockPixels(e, bmp);
+    ok = true;
   }
-  env->CallVoidMethod(bmp, env->GetMethodID(bc, "recycle", "()V"));
-  if (env->ExceptionCheck()) env->ExceptionClear();
-  env->PopLocalFrame(nullptr);
+  e->CallVoidMethod(bmp, e->GetMethodID(bc, "recycle", "()V"));
+  if (e->ExceptionCheck()) e->ExceptionClear();
+  e->PopLocalFrame(nullptr);
+  return ok;
+}
+
+static TextTex uploadText(const NamePx& p) {   // GL thread only
+  TextTex r;
+  r.t = newTex();
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p.w, p.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, p.px.data());
+  r.w = p.w;
+  r.h = p.h;
   return r;
+}
+
+static TextTex makeText(const std::string& utf8, float px) {   // main thread, on demand (messages, names not prerendered yet)
+  NamePx p;
+  if (!renderTextPixels(env, utf8, px, p)) return TextTex();
+  return uploadText(p);
 }
 
 // ------------------------------------------------------------------ native overlay text (no JNI, no Java objects, no GC)
@@ -1555,11 +1594,26 @@ static void drawList() {
   // new rows inside one frame is a visible hitch, so only a few are built per frame: visible rows first,
   // then the rows about to scroll in. A row whose name is not ready yet just shows its divider.
   int budget = (touching || fling) ? 1 : 6;
+  int upBudget = (touching || fling) ? 4 : 12;   // uploads of names the scan thread already rendered (cheap)
   bool missing = false;
   auto ensure = [&](int r) -> const TextTex* {
     if (r < 0 || r >= n) return nullptr;
     auto it = names.find(folders[r].name);
     if (it != names.end()) return &it->second;
+    {   // rendered by the scan thread: only a texture upload is left to do here
+      NamePx np;
+      bool have = false, later = false;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        auto pi = namePx.find(folders[r].name);
+        if (pi != namePx.end()) {
+          if (upBudget > 0) { np = std::move(pi->second); namePx.erase(pi); have = true; }
+          else later = true;   // ready, but this frame's upload budget is used up
+        }
+      }
+      if (have) { upBudget--; return &names.emplace(folders[r].name, uploadText(np)).first->second; }
+      if (later || namesPending) { missing = true; return nullptr; }   // ready next frame / still coming from the scan thread: do not render it here too
+    }
     if (budget <= 0) { missing = true; return nullptr; }
     budget--;
     return &names.emplace(folders[r].name, makeText(folders[r].name, 18 * dp)).first->second;
