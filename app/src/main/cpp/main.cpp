@@ -1641,7 +1641,7 @@ extern "C" void android_main(android_app* a) {
 
   const std::string base = a->activity->internalDataPath ? a->activity->internalDataPath : "/data/local/tmp";
   cacheDir = base + "/c" + std::to_string(kThumb);   // path-hash keyed; the size is in the name so a new size never reuses blurry thumbs
-  logPath = base + "/log.txt";
+  logPath = "/storage/emulated/0/brute-gallery-log.txt";
   mkdir(cacheDir.c_str(), 0755);
   purgeT = std::thread(purgeOld, std::vector<std::string>{base + "/t", base + "/t" + std::to_string(kThumb)});   // MediaStore-id keyed caches of older builds
 
