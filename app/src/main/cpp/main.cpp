@@ -64,6 +64,13 @@ static const float   kMaxZoom    = 8.f;    // viewer: pinch limit (multiple of f
 static const float   kDoubleTapZoom = 3.f; // viewer: double tap toggles 1x <-> this, instantly
 static const float   kTargetHz   = 240.f;  // asked of the compositor; it is a hint. Set to your panel's rate if the log shows it fell to 60
 static const double  kRescanMs   = 3000;   // returning to the folder list rescans at most this often
+static const float   kFlingFriction = 2.5f;   // list/grid coast: exponential decay per second (higher = stops sooner)
+static const float   kFlingMinVel   = 150.f;  // dp/s needed at release to start coasting
+static const float   kFlingStopVel  = 10.f;   // dp/s below which the coast ends
+static const float   kFlingMaxVel   = 8000.f; // dp/s cap on release speed
+static const float   kFlingMaxDt    = 0.05f;  // s, longest step integrated after a late frame
+static const double  kVelWindowMs   = 80;     // release speed is measured over this much recent touch history
+static const double  kVelPauseMs    = 50;     // finger still this long before release: no fling
 
 static double nowMs() {
   timespec ts;
@@ -120,6 +127,11 @@ enum { LIST, GRID, VIEW };
 static int view = LIST, curFolder, viewPos, scrollDir = 1, viewDir = 1;
 static float listScroll, gridScroll, scrollVel, prevScroll;
 static bool touching, vsyncPosted, moved;
+static float flingVel;                // signed px/s, + = scrolling down the content. Tracked while dragging, coasted after release
+static bool caughtFling;              // this touch stopped a coast, so it must not also count as a tap
+static float velY[32];                // ring of recent finger positions
+static double velT[32], velMoveT;     // their event times (ms), and when the finger last actually moved
+static int velHead, velN;
 static int64_t lastVs;
 static int curW, curH, cols = 3;
 static float gap = 2, cellSz = 100, pitch = 102, rowH = 160, gx0;   // whole pixels: see metrics()
@@ -1011,6 +1023,33 @@ static void scrollBy(float d) {
   if (d != 0) scrollDir = d > 0 ? 1 : -1;
 }
 
+static void velAdd(float y, double t) {
+  if (!velN || fabsf(y - velY[(velHead + 31) & 31]) >= 1.f) velMoveT = t;
+  velY[velHead] = y;
+  velT[velHead] = t;
+  velHead = (velHead + 1) & 31;
+  if (velN < 32) velN++;
+}
+
+static void velReset(float y, double t) {
+  velN = 0;
+  flingVel = 0;
+  velAdd(y, t);
+}
+
+static float velocity() {   // signed scroll speed over the last kVelWindowMs
+  int nw = (velHead + 31) & 31, old = nw;
+  for (int k = 1; k < velN; k++) {
+    int j = (nw + 32 - k) & 31;
+    if (velT[nw] - velT[j] > kVelWindowMs) break;
+    old = j;
+  }
+  double dt = velT[nw] - velT[old];
+  if (dt < 4) return 0;
+  float v = (float) ((velY[old] - velY[nw]) / (dt / 1000.0)), mx = kFlingMaxVel * dp;
+  return std::min(std::max(v, -mx), mx);
+}
+
 static int viewIdx() { return folders[curFolder].items[viewPos]; }
 
 static FTex* fullFor(int idx) {
@@ -1110,6 +1149,7 @@ static void clearFulls() {
 }
 
 static bool goBack() {
+  flingVel = 0;   // a coast never carries over to another screen
   if (view == VIEW) { view = GRID; clearFulls(); dirty = true; return true; }
   if (view == GRID) { view = LIST; if (nowMs() - scanStartMs > kRescanMs) needScan = true; dirty = true; return true; }
   return false;
@@ -1145,10 +1185,10 @@ static void writeLog() {
 static void tap(float x, float y) {
   if (kStats && ovlW > 0 && x < ovlW && y < ovlH) { writeLog(); return; }
   if (view == LIST) {
-    int r = (int) floorf((y + roundf(listScroll)) / rowH);
+    int r = (int) floorf((y + listScroll) / rowH);
     if (r >= 0 && r < (int) folders.size()) { curFolder = r; view = GRID; gridScroll = 0; }
   } else if (view == GRID && curFolder < (int) folders.size()) {
-    int c = (int) floorf((x - gx0) / pitch), r = (int) floorf((y + roundf(gridScroll)) / pitch);
+    int c = (int) floorf((x - gx0) / pitch), r = (int) floorf((y + gridScroll) / pitch);
     int i = r * cols + c;
     if (c >= 0 && c < cols && r >= 0 && i < (int) folders[curFolder].items.size()) {
       viewPos = i;
@@ -1232,6 +1272,8 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
     if (action == AMOTION_EVENT_ACTION_DOWN) {
       tx0 = tlx = x; ty0 = tly = y;
+      caughtFling = flingVel != 0;
+      velReset(y, AMotionEvent_getEventTime(e) / 1e6);   // also stops any coast, right here
       moved = false; touching = true; pinching = false; gestureZoom = false;
       panStartX = panX;
       float ed = 24 * dp;   // system gesture zones (back / home)
@@ -1245,6 +1287,10 @@ static int32_t onInput(android_app*, AInputEvent* e) {
           pinchMove(x, y, AMotionEvent_getX(e, 1), AMotionEvent_getY(e, 1));
       } else {
         touchStep(x, y);
+        if (view != VIEW) {
+          velAdd(y, evMs);
+          flingVel = (moved && !ignoreTouch) ? velocity() : 0.f;
+        }
       }
     } else if (action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
       if (view == VIEW && !ignoreTouch) startPinch(e, -1);
@@ -1256,14 +1302,23 @@ static int32_t onInput(android_app*, AInputEvent* e) {
         tly = AMotionEvent_getY(e, r);
         panStartX = panX;
       }
+      if (view != VIEW && up == 0 && AMotionEvent_getPointerCount(e) >= 2) {   // handoff: follow the other finger, no jump
+        tlx = AMotionEvent_getX(e, 1);
+        tly = AMotionEvent_getY(e, 1);
+        moved = true;
+        velReset(tly, AMotionEvent_getEventTime(e) / 1e6);
+      }
     } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
       touching = false;   // the system took the gesture (back/home swipe)
       pinching = false;
+      flingVel = 0;
     } else if (action == AMOTION_EVENT_ACTION_UP) {
       touching = false;
       pinching = false;
+      if (view == VIEW || !moved || ignoreTouch || fabsf(flingVel) <= kFlingMinVel * dp ||
+          AMotionEvent_getEventTime(e) / 1e6 - velMoveT > kVelPauseMs) flingVel = 0;
       if (ignoreTouch) {}
-      else if (!moved) { if (!sideTouch) tap(x, y); }
+      else if (!moved) { if (!sideTouch && !caughtFling) tap(x, y); }
       else if (view == VIEW) {
         if (zoom > 1.001f) {   // zoomed: no photo change unless the pan started at that edge and the finger went far
           float fw, fh, dx = x - tx0;
@@ -1288,7 +1343,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
 
 static void onCmd(android_app* a, int32_t cmd) {
   if (cmd == APP_CMD_INIT_WINDOW && a->window) initWindow(a->window);
-  else if (cmd == APP_CMD_TERM_WINDOW) termWindow();
+  else if (cmd == APP_CMD_TERM_WINDOW) { flingVel = 0; termWindow(); }
   else if (cmd == APP_CMD_RESUME) needScan = true;   // also what follows the permission dialog
   dirty = true;
 }
@@ -1448,7 +1503,7 @@ static void drawCell(int idx, float x, float y, float s) {
 static void drawList() {
   int n = (int) folders.size();
   if (!n) return;
-  const float so = roundf(listScroll);
+  const float so = listScroll;
   int r0 = std::max(0, (int) floorf(so / rowH));
   int r1 = std::min(n - 1, (int) floorf((so + curH) / rowH));
   const int sc = fscale(18), tx = (int) roundf(16 * dp), maxc = std::max(1, (curW - 2 * tx) / (8 * sc));
@@ -1467,7 +1522,7 @@ static void drawGrid() {
   int n = (int) items.size();
   int rows = (n + cols - 1) / cols;
   if (!rows) return;
-  const float so = roundf(gridScroll);
+  const float so = gridScroll;
   int r0 = std::max(0, (int) floorf(so / pitch));
   int r1 = std::min(rows - 1, (int) floorf((so + curH) / pitch));
   for (int r = r0; r <= r1; r++) {
@@ -1585,8 +1640,18 @@ static void frame(int64_t vsyncNs) {
   if (touching && moved) { double l = t0 - evMs; if (l >= 0 && l < 200) { latSum += l; latN++; if (l > latMax) latMax = l; } }
   if (view != VIEW) {
     scrollBy(0);   // re-clamp (rotation, rescan)
+    if (!touching && flingVel != 0) {   // coast: exact exponential decay, so the distance doesn't depend on frame rate
+      float dt = std::min(std::max((float) (raw / 1000.0), 0.f), kFlingMaxDt);
+      float next = flingVel * expf(-kFlingFriction * dt);
+      scrollBy((flingVel - next) / kFlingFriction);
+      flingVel = next;
+      float pos = view == LIST ? listScroll : gridScroll;
+      if (fabsf(flingVel) < kFlingStopVel * dp || (flingVel < 0 && pos <= 0) || (flingVel > 0 && pos >= maxScroll()))
+        flingVel = 0;   // slow enough, or hit an edge: stop dead
+    }
     float cur = view == LIST ? listScroll : gridScroll;
-    scrollVel = (raw > 1 && raw < 100) ? fabsf(cur - prevScroll) / (float) (raw / 1000.0) : 0.f;
+    scrollVel = (!touching && flingVel != 0) ? fabsf(flingVel)
+              : (raw > 1 && raw < 100) ? fabsf(cur - prevScroll) / (float) (raw / 1000.0) : 0.f;
     prevScroll = cur;
   }
 
@@ -1611,7 +1676,7 @@ static void frame(int64_t vsyncNs) {
   double pe = nowMs();
   eglSwapBuffers(dpy, surf);
   pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pStat = pe - ps; pSwap = nowMs() - pe;
-  if (touching) dirty = true;   // one frame per vsync while a finger is down: every frame uses the newest position
+  if (touching || flingVel != 0) dirty = true;   // one frame per vsync while a finger is down or the list is coasting
 }
 
 static void onVsync(int64_t ns, void*) {
