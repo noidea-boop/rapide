@@ -22,6 +22,7 @@
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <condition_variable>
 #include <dirent.h>
 #include <deque>
@@ -142,7 +143,7 @@ static std::vector<int> wantIdx;
 // diagnostics (tap the stats overlay to copy the log to the clipboard)
 static std::deque<std::string> logQ;   // main thread only
 static std::atomic<int64_t> decN{0}, decUs{0}, decMaxUs{0}, upN{0}, upUs{0};
-static double pDrain, pDraw, pPub, pSwap;     // phase times of the previous frame (ms)
+static double pDrain, pDraw, pPub, pStat, pSwap;     // phase times of the previous frame (ms)
 static double latSum, latMax, evMs, statsLast, copiedUntil, panelHz = 60;
 static int latN, dropLines;
 static bool ignoreTouch, sideTouch, caught;   // caught: this touch stopped a moving list, so it is a brake, not a tap
@@ -367,7 +368,19 @@ static GLuint newTex() {
 
 static GLuint upload(const Res& r, GLuint t) {
   if (!t) t = newTex(); else glBindTexture(GL_TEXTURE_2D, t);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.w, r.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, r.px.data());
+  if ((r.id & kHi) && r.h > 256 && upState == 1) {
+    // The big zoom texture (up to 48 MB) goes up in thin bands with a short pause between them. One huge call keeps the
+    // GPU driver busy for 50-100 ms, and the UI thread's buffer swap waits for it: a dropped frame when the sharp photo arrives.
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.w, r.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    for (int y = 0; y < r.h; y += 128) {
+      int bh = std::min(128, r.h - y);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, r.w, bh, GL_RGBA, GL_UNSIGNED_BYTE, r.px.data() + (size_t) y * r.w * 4);
+      glFlush();
+      std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+  } else {
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.w, r.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, r.px.data());
+  }
   return t;
 }
 
@@ -1065,7 +1078,11 @@ static int32_t onInput(android_app*, AInputEvent* e) {
         dirty = true;
         return 1;
       }
-      if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) { moved = true; tlx = tx0; tly = ty0; }   // scroll from where the finger went down: the slop distance is not lost
+      if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) {
+        moved = true;
+        if (view == VIEW) { tlx = x; tly = y; }   // zoomed pan starts from here, like Android's own scrolling: no 8 dp jump in one frame
+        else { tlx = tx0; tly = ty0; }
+      }   // scroll from where the finger went down: the slop distance is not lost
       if (moved && view != VIEW && !ignoreTouch) {
         scrollBy(-(y - tly));
       }
@@ -1434,10 +1451,11 @@ static void copyLog() {
 }
 
 static void drawStats() {
+  static char b[160];       // overlay text of the last second
+  static bool stale;        // b holds text that is not rendered into statsT yet
   double now = nowMs();
   if (now - statsLast > 1000) {
     statsLast = now;
-    char b[160];
     shN = stN; shWorst = stWorst; shDrops = stDrops; shMin = stMin < 1e8 ? stMin : 0;
     stN = stDrops = 0; stWorst = 0; stMin = 1e9;
     snprintf(b, sizeof b, "1st %.0f | cpu %.1f | tex %d | %dfps min %.1f worst %.1f drops %d",
@@ -1456,8 +1474,15 @@ static void drawStats() {
       latSum = latMax = 0; latN = 0; dropLines = 0;
     }
     if (copiedUntil > now) { size_t l = strlen(b); snprintf(b + l, sizeof b - l, "  [LOG COPIED]"); }
+    stale = true;
+  }
+  // Building the text goes through Java (Paint, Bitmap, Canvas) and a texture upload: a few ms plus garbage for the
+  // Java GC, which shows up as a hitch in a slow pan or zoom. So it waits until no gesture or glide is running; the
+  // log lines above are still written every second, only the on-screen text lags during a gesture.
+  if (stale && (!statsT.t || !(touching || fling || panFling || zAnim))) {
     freeText(statsT);
     statsT = makeText(b, 12 * dp);
+    stale = false;
   }
   if (!statsT.t) return;
   drawTex(grayTex, 0, 0, statsT.w + 8.f * dp, statsT.h + 4.f * dp);
@@ -1531,7 +1556,7 @@ static void frame(int64_t vsyncNs) {
       if (stMin < 1e8 && raw > stMin * 1.5 && (touching || fling)) {
         stDrops++;
         if (dropLines++ < 3)
-          logf("DROP %.1fms | prev frame: drain %.1f draw %.1f pub %.1f swap %.1f | v%d fl%d touch%d", raw, pDrain, pDraw, pPub, pSwap,
+          logf("DROP %.1fms | prev frame: drain %.1f draw %.1f pub %.1f stats %.1f swap %.1f | v%d fl%d touch%d", raw, pDrain, pDraw, pPub, pStat, pSwap,
                view, (int) fling, (int) touching);
       }
     }
@@ -1555,10 +1580,11 @@ static void frame(int64_t vsyncNs) {
   double pd = nowMs();
 
   cpuAvg = cpuAvg * 0.9 + (nowMs() - t0) * 0.1;
+  double ps = nowMs();
   if (kStats) drawStats();
   double pe = nowMs();
   eglSwapBuffers(dpy, surf);
-  pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pSwap = nowMs() - pe;
+  pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pStat = pe - ps; pSwap = nowMs() - pe;
   if (touching || fling || panFling || zAnim) dirty = true;   // keep frames continuous while dragging/flinging/gliding
 }
 
