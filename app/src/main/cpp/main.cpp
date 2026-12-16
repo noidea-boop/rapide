@@ -1,15 +1,14 @@
 // Brute-force gallery, v3. NativeActivity + GLES3 + AImageDecoder. One file on purpose.
 // Folder list -> thumbnail grid -> fullscreen. No animation: every pixel of motion is the finger, 1:1, hard-clamped.
 //
-// Java/JNI: exactly one call, requestPerm() (Activity.requestPermissions). Everything else is plain NDK/libc:
+// No Java, no JNI, no toasts, no on-screen messages. The only output besides photos is the log.
 //   scanning      opendir/readdir/fstatat on /storage/emulated/0 (parallel walk, no MediaStore)
 //   text          8x16 bitmap font baked into this file, one batched draw call per frame, zero allocations
-//   log           written to <internalDataPath>/log.txt when you tap the overlay (no clipboard)
+//   log           written to <internalDataPath>/log.txt when you tap the overlay
 //   refresh rate  ANativeWindow_setFrameRate(kTargetHz); the panel's answer is read back via AChoreographer
-//
-// Storage access: see the notes at the bottom of the answer. Short version: READ_MEDIA_IMAGES (API 33+) /
-// READ_EXTERNAL_STORAGE (<= 32) is enough to list and open indexed-type images by path; MANAGE_EXTERNAL_STORAGE
-// is only needed for files the media permission can't see.
+//   permission    manual: grant "All files access" yourself (Settings, or
+//                 adb shell appops set dev.brute.gallery MANAGE_EXTERNAL_STORAGE allow). Without it the scan gets
+//                 EACCES, logs it, and the screen stays empty. Returning to the app rescans.
 #include <android_native_app_glue.h>
 #include <android/imagedecoder.h>
 #include <android/bitmap.h>
@@ -20,7 +19,6 @@
 #include <android/choreographer.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
-#include <jni.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
@@ -92,7 +90,7 @@ static android_app* app;
 static ALooper* mainLooper;
 static float dp = 2.6f;
 static double tStart, firstThumb, cpuAvg;
-static bool dirty = true, needScan = true, scanned, permDenied, permAsked;
+static bool dirty = true, needScan = true;
 static uint32_t epoch = 1, frameNo;
 
 static std::vector<Img> imgs;          // main thread only
@@ -165,27 +163,6 @@ static void lg(const char* fmt, ...) {
   logQ.push_back(b);
   if (logQ.size() > 400) logQ.pop_front();
   __android_log_print(ANDROID_LOG_INFO, "brute", "%s", b);
-}
-
-// ------------------------------------------------------------------ the only JNI
-// requestPermissions() has no NDK equivalent. Called at most once, and only when the scan found nothing or got EACCES
-// (on an already-granted permission Android just returns, no dialog). The result needs no callback: the permission
-// dialog pauses/resumes the activity, and APP_CMD_RESUME triggers the rescan.
-static void requestPerm() {
-  JavaVM* vm = app->activity->vm;
-  JNIEnv* e = nullptr;
-  if (vm->AttachCurrentThread(&e, nullptr) != JNI_OK || !e) return;
-  e->PushLocalFrame(16);
-  jobject act = app->activity->clazz;
-  jclass ac = e->GetObjectClass(act);
-  jclass sc = e->FindClass("java/lang/String");
-  const char* p = app->activity->sdkVersion >= 33 ? "android.permission.READ_MEDIA_IMAGES" : "android.permission.READ_EXTERNAL_STORAGE";
-  jobjectArray arr = e->NewObjectArray(1, sc, e->NewStringUTF(p));
-  jmethodID m = e->GetMethodID(ac, "requestPermissions", "([Ljava/lang/String;I)V");
-  if (m) e->CallVoidMethod(act, m, arr, 1);
-  if (e->ExceptionCheck()) e->ExceptionClear();
-  e->PopLocalFrame(nullptr);
-  vm->DetachCurrentThread();
 }
 
 // ------------------------------------------------------------------ scanning (no MediaStore)
@@ -1430,10 +1407,7 @@ static void applyScan() {
     scanReady = false;
   }
   lg("scan: %zu images, %zu folders, walk %.0f ms, %.0f ms until applied%s", r.imgs.size(), r.folders.size(), queryMs,
-     nowMs() - scanStartMs, r.denied ? " (EACCES)" : "");
-  scanned = true;
-  permDenied = r.denied;
-  if ((r.denied || r.imgs.empty()) && !permAsked) { permAsked = true; requestPerm(); }
+     nowMs() - scanStartMs, r.denied ? " | EACCES on root: grant All files access" : "");
 
   bool same = r.imgs.size() == imgs.size();   // identical result: keep everything (no rebuild, no cache re-warm from zero)
   for (size_t i = 0; same && i < imgs.size(); i++)
@@ -1537,12 +1511,6 @@ static void drawView() {
   if (viewPos > 0) wantImg(items[viewPos - 1]);
 }
 
-static void drawMsg(const char* s) {
-  const int sc = fscale(16), n = (int) strlen(s), maxc = std::max(1, curW / (8 * sc));
-  float w = (float) std::min(n, maxc) * 8 * sc;
-  textRun(s, (curW - w) * .5f, (curH - 16.f * sc) * .5f, sc, maxc);
-}
-
 static void drawStats() {
   static char b[200];
   double now = nowMs();
@@ -1629,9 +1597,7 @@ static void frame(int64_t vsyncNs) {
   glUseProgram(prog);
   glUniform2f(uScr, (float) curW, (float) curH);
 
-  if (permDenied && folders.empty()) drawMsg("Allow photo access in Settings");
-  else if (scanned && folders.empty()) drawMsg("No images found");
-  else if (view == LIST) drawList();
+  if (view == LIST) drawList();
   else if (view == GRID) drawGrid();
   else drawView();
   flushText();
