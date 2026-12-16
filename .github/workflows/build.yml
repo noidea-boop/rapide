@@ -1,0 +1,59 @@
+name: build-apk
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find project (unzips brute-gallery.zip if that is what was uploaded)
+        run: |
+          if [ -z "$(find . -name settings.gradle | head -n1)" ] && [ -f brute-gallery.zip ]; then
+            unzip -q brute-gallery.zip -d proj
+          fi
+          echo "PROJ=$(dirname "$(find . -name settings.gradle | head -n1)")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: NDK and CMake
+        run: $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;26.3.11579264" "cmake;3.22.1"
+
+      - name: Build
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -o pipefail
+          gradle --no-daemon assembleRelease 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      # Only runs when the build fails: short errors first, full log too.
+      - name: Collect logs
+        if: failure()
+        run: |
+          grep -E -A3 "error:|error \(|What went wrong|FAILED" build.log | head -n 120 > errors.txt || true
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          path: |
+            errors.txt
+            build.log
+
+      # Only runs when the build succeeds.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: brute-gallery-apk
+          path: ${{ env.PROJ }}/app/build/outputs/apk/release/app-release.apk
