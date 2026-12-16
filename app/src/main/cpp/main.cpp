@@ -45,6 +45,8 @@ static const int    kWorkers  = 3;     // decode threads
 static const size_t kDoneCap  = 24;    // decoded-but-not-uploaded cap
 static const int    kWarm     = 12;    // folder list: pre-decode this many thumbs per visible folder
 static const float  kMaxZoom  = 8.f;   // viewer: pinch zoom limit (multiple of the fit-to-screen size)
+static const float  kDoubleTapZoom = 3.f;    // viewer: double-tap zooms to this multiple of the fit size
+static const double kZoomAnimMs    = 220;    // viewer: duration of the double-tap zoom glide
 static const int64_t kHi      = 1LL << 62;   // tag on an id: this decode is the high-resolution one for zooming
 
 static double nowMs() {
@@ -121,6 +123,13 @@ static float zoom = 1, panX, panY;
 static FTex hiT{0, 0, 0, 0};     // high-resolution decode of the current photo, used while zoomed (main thread only)
 static int64_t hiReqId = -1;     // photo the hi-res decode was already requested for
 static int hiCap = 4096;         // long-side cap of the hi-res decode (lowered to GL_MAX_TEXTURE_SIZE if smaller)
+static bool panFling, zAnim;     // pan momentum running / double-tap zoom glide running
+static float pfX0, pfY0, pfDX, pfDY, pfDur;   // pan momentum: start pan, total travel, duration (s)
+static int64_t pfT0;                          // pan momentum: lift-off time (ns, input clock = vsync clock)
+static float zaZ0, zaZ1, zaFx, zaFy, zaPx0, zaPy0;   // zoom glide: start/target zoom, fixed screen point, start pan
+static double zaT0;
+static double lastTapT;          // time of the previous tap in the viewer (double-tap detection), 0 = none
+static float lastTapX, lastTapY;
 static std::atomic<int64_t> fdN{0}, fdUs{0}, fdMaxUs{0};
 static uint32_t frameNo;
 static std::unordered_map<int64_t, Tex> tex;
@@ -760,6 +769,8 @@ static void clampPan() {
 
 static void resetZoom() {
   zoom = 1; panX = panY = 0;
+  panFling = zAnim = false;
+  lastTapT = 0;
   if (hiT.t) trashTex(hiT.t);
   hiT = FTex{0, 0, 0, 0};
   hiReqId = -1;
@@ -778,6 +789,29 @@ static void requestHi() {
     fullQ.push_front(FullReq{m.id | kHi, m.path, hiCap, hiCap});
   }
   cv.notify_all();
+}
+
+// Glide to zoom z1 keeping the photo point under screen point (fx, fy) where it is (double tap).
+static void startZoomAnim(float fx, float fy, float z1) {
+  float fw, fh;
+  if (!fitSize(fw, fh)) return;
+  panFling = false;
+  zaZ0 = zoom; zaZ1 = z1; zaFx = fx; zaFy = fy; zaPx0 = panX; zaPy0 = panY;
+  zaT0 = nowMs();
+  zAnim = true;
+  dirty = true;
+}
+
+static void stepZoomAnim() {
+  float u = (float) std::min(1.0, (nowMs() - zaT0) / kZoomAnimMs);
+  float e = 1.f - powf(1.f - u, 3.f);                  // ease-out: fast start, soft landing
+  zoom = u >= 1.f ? zaZ1 : zaZ0 * powf(zaZ1 / zaZ0, e);   // geometric: the zoom feels even
+  float k = zoom / zaZ0, cx = curW * .5f, cy = curH * .5f;
+  panX = (zaFx - cx) - (zaFx - cx - zaPx0) * k;
+  panY = (zaFy - cy) - (zaFy - cy - zaPy0) * k;
+  clampPan();
+  if (u >= 1.f) zAnim = false;
+  dirty = true;
 }
 
 // Ask for the current photo and its neighbours at screen size (current first, then the swipe direction).
@@ -832,14 +866,14 @@ static float pinchX, pinchY, pinchDist;
 // c1, the slope at the newest sample, as the finger speed. A plain average over 100 ms reads too low for a
 // flick that is still speeding up when the finger lifts, which made every fling too weak.
 static const int NS = 24;
-static float sY[NS];
+static float sX[NS], sY[NS];
 static double sT[NS];
 static int sC;
-static void pushS(float y, double t) {
+static void pushS(float x, float y, double t) {
   if (sC > 0 && t - sT[(sC - 1) % NS] > 0.04) sC = 0;   // finger was still for 40 ms: forget the old samples (as Android does)
-  sY[sC % NS] = y; sT[sC % NS] = t; sC++;
+  sX[sC % NS] = x; sY[sC % NS] = y; sT[sC % NS] = t; sC++;
 }
-static float calcVel() {
+static float calcVel(const float* sv) {   // sv = sX or sY: the same fit, once per axis
   if (sC < 2) return 0;
   const int newest = (sC - 1) % NS;
   double tt[NS], yy[NS];
@@ -848,7 +882,7 @@ static float calcVel() {
     int j = (sC - 1 - k) % NS;
     double age = sT[newest] - sT[j];
     if (age > 0.1) break;
-    tt[m] = -age; yy[m] = sY[j]; m++;
+    tt[m] = -age; yy[m] = sv[j]; m++;
   }
   if (m < 2) return 0;
   const int n = std::min(3, m);   // unknowns: 3 for a parabola, 2 (a line) when there are only 2 samples
@@ -897,6 +931,24 @@ static void startFling(float v, int64_t upNs) {
   fling = true;
 }
 
+// Pan momentum in the viewer: the same OverScroller-style fling as the lists, in two dimensions. (vx, vy) is the
+// finger velocity in px/s; the photo keeps travelling in that direction and slows down like a glass surface under
+// friction. It stops at the photo's edges (see frame()).
+static void startPanFling(float vx, float vy, int64_t upNs) {
+  float v = std::hypot(vx, vy);
+  if (v < 50 * dp) return;
+  if (v > 8000 * dp) { vx *= 8000 * dp / v; vy *= 8000 * dp / v; v = 8000 * dp; }
+  const float coeff = 0.015f * 9.80665f * 39.37f * 160.f * dp * 0.84f;   // same constants as startFling
+  const float ref = coeff / 0.35f;
+  pfDur = kDecel * 0.35f * powf(v / ref, 1.f / (kDecel - 1.f));
+  float dist = v * pfDur / kDecel;
+  pfDX = vx / v * dist;
+  pfDY = vy / v * dist;
+  pfX0 = panX; pfY0 = panY;
+  pfT0 = upNs;
+  panFling = true;
+}
+
 static void copyLog();
 
 static void tap(float x, float y) {
@@ -912,6 +964,14 @@ static void tap(float x, float y) {
       view = VIEW;
       viewDir = 1;
       requestFull();
+    }
+  } else if (view == VIEW) {   // double tap: zoom in around the tap, or back out when already zoomed
+    double now = nowMs();
+    if (lastTapT > 0 && now - lastTapT < 300 && std::hypot(x - lastTapX, y - lastTapY) < 48 * dp) {
+      lastTapT = 0;
+      startZoomAnim(x, y, zoom > 1.001f ? 1.f : kDoubleTapZoom);
+    } else {
+      lastTapT = now; lastTapX = x; lastTapY = y;
     }
   }
 }
@@ -933,6 +993,8 @@ static bool startPinch(AInputEvent* e, int skip) {
     if (i == skip) continue;
     if (a < 0) a = i; else b = i;
   }
+  sC = 0;   // old finger samples belong to a different gesture
+  panFling = zAnim = false;
   if (b < 0) { pinching = false; return false; }
   float x0 = AMotionEvent_getX(e, a), y0 = AMotionEvent_getY(e, a), x1 = AMotionEvent_getX(e, b), y1 = AMotionEvent_getY(e, b);
   pinchX = (x0 + x1) * .5f;
@@ -967,8 +1029,9 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     if (action == AMOTION_EVENT_ACTION_DOWN) {
       tx0 = x; ty0 = y; tlx = x; tly = y; vel = 0; moved = false; touching = true;
       pinching = false; gestureZoom = false;
+      panFling = false; zAnim = false;   // a touch catches a gliding photo
       caught = fling;   // touching a moving list stops it, and that touch must not open a photo
-      fling = false; lastVs = 0; sC = 0; pushS(y, t);
+      fling = false; lastVs = 0; sC = 0; pushS(x, y, t);
       float ed = 24 * dp;   // system gesture zones (back / home)
       sideTouch = x < ed || x > curW - ed;   // side edge: no taps or photo swipes, but vertical scrolling still works
       ignoreTouch = y > curH - 32 * dp;      // bottom edge (home gesture): ignore completely
@@ -987,8 +1050,8 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       tlx = x;
       tly = y;
       for (size_t h = 0, hn = AMotionEvent_getHistorySize(e); h < hn; h++)   // every sample since the last event: better fling velocity
-        pushS(AMotionEvent_getHistoricalY(e, 0, h), AMotionEvent_getHistoricalEventTime(e, h) / 1e9);
-      pushS(y, t);
+        pushS(AMotionEvent_getHistoricalX(e, 0, h), AMotionEvent_getHistoricalY(e, 0, h), AMotionEvent_getHistoricalEventTime(e, h) / 1e9);
+      pushS(x, y, t);
     } else if (action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
       if (view == VIEW && !ignoreTouch) startPinch(e, -1);
     } else if (action == AMOTION_EVENT_ACTION_POINTER_UP) {
@@ -1008,10 +1071,17 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       pinching = false;
       if (ignoreTouch) {}
       else if (!moved) { if (!sideTouch && !caught) tap(x, y); }
-      else if (view == VIEW) { if (!sideTouch && !gestureZoom && zoom <= 1.001f) swipe(x, y); }   // zoomed: no photo change, zoom out first
+      else if (view == VIEW) {
+        if (zoom > 1.001f) {   // zoomed: no photo change (zoom out first); the lift-off flicks the photo along
+          pushS(x, y, t);
+          startPanFling(-calcVel(sX), -calcVel(sY), AMotionEvent_getEventTime(e));   // calcVel is scroll direction, a pan follows the finger
+        } else if (!sideTouch && !gestureZoom) {
+          swipe(x, y);
+        }
+      }
       else {
-        pushS(y, t);   // the lift-off sample counts too: if the finger rested for 40 ms before lifting there is no fling
-        vel = std::min(std::max(calcVel(), -8000.f * dp), 8000.f * dp);
+        pushS(x, y, t);   // the lift-off sample counts too: if the finger rested for 40 ms before lifting there is no fling
+        vel = std::min(std::max(calcVel(sY), -8000.f * dp), 8000.f * dp);
         if (fabsf(vel) >= 50 * dp) startFling(vel, AMotionEvent_getEventTime(e));
         else vel = 0;
       }
@@ -1387,6 +1457,20 @@ static void frame(int64_t vsyncNs) {
     if (end || fabsf(got - want) > 0.5f) { fling = false; vel = 0; }       // finished, or hit the top/bottom
     dirty = true;
   }
+  if (panFling && view == VIEW) {   // pan momentum, on the vsync clock like the list fling
+    float t = std::max(0.f, (float) ((vsyncNs - pfT0) / 1e9));
+    bool end = t >= pfDur;
+    float f = end ? 1.f : 1.f - powf(1.f - t / pfDur, kDecel);
+    float wx = pfX0 + pfDX * f, wy = pfY0 + pfDY * f;
+    panX = wx; panY = wy;
+    clampPan();
+    bool bx = fabsf(pfDX) < 1.f || fabsf(panX - wx) > 0.5f, by = fabsf(pfDY) < 1.f || fabsf(panY - wy) > 0.5f;   // each axis: no travel, or stopped by the photo's edge
+    if (end || (bx && by)) panFling = false;
+    dirty = true;
+  } else {
+    panFling = false;
+  }
+  if (zAnim && view == VIEW) stepZoomAnim(); else zAnim = false;
   if (!dirty) return;
   dirty = false;
   frameNo++;
@@ -1428,7 +1512,7 @@ static void frame(int64_t vsyncNs) {
   double pe = nowMs();
   eglSwapBuffers(dpy, surf);
   pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pSwap = nowMs() - pe;
-  if (touching || fling) dirty = true;   // keep frames continuous while dragging/flinging
+  if (touching || fling || panFling || zAnim) dirty = true;   // keep frames continuous while dragging/flinging/gliding
 }
 
 static void onVsync(int64_t ns, void*) {
