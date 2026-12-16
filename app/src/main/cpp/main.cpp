@@ -1131,8 +1131,12 @@ static void pinchMoveXY(float x0, float y0, float x1, float y1) {
   float mx = (x0 + x1) * .5f, my = (y0 + y1) * .5f, dist = std::hypot(x1 - x0, y1 - y0);
   float z0 = zoom;
   if (pinchDist > 1.f && dist > 1.f) {   // 1:1 with the fingers inside 1..kMaxZoom, increasing resistance outside
-    pinchRaw = std::min(std::max(pinchRaw * dist / pinchDist, 0.2f), 40.f);
-    zoom = softZoom(pinchRaw);
+    // pinchRaw may only travel inside the range that softZoom maps onto [kMinZoomFree, kMaxZoomFree]. Letting it run
+    // further (it used to go 0.2..40) left a dead zone: the zoom sat pinned at the limit while the fingers had to
+    // come back a long way before it reacted. It also made clampPan() cut the zoom AFTER the pan had been computed for
+    // the uncut one, so the photo jumped under the fingers at the limits.
+    pinchRaw = std::min(std::max(pinchRaw * dist / pinchDist, rawZoom(kMinZoomFree)), rawZoom(kMaxZoomFree));
+    zoom = std::min(std::max(softZoom(pinchRaw), kMinZoomFree), kMaxZoomFree);
   }
   float k = zoom / z0, cx = curW * .5f, cy = curH * .5f;
   panX = (mx - cx) - (pinchX - cx - panX) * k;
