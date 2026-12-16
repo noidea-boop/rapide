@@ -1036,7 +1036,12 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       sideTouch = x < ed || x > curW - ed;   // side edge: no taps or photo swipes, but vertical scrolling still works
       ignoreTouch = y > curH - 32 * dp;      // bottom edge (home gesture): ignore completely
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
-      if (pinching && AMotionEvent_getPointerCount(e) >= 2) { pinchMove(e); dirty = true; return 1; }
+      if (pinching && AMotionEvent_getPointerCount(e) >= 2) {
+        evMs = AMotionEvent_getEventTime(e) / 1e6;   // keeps the input-latency stat honest during a pinch
+        pinchMove(e);
+        dirty = true;
+        return 1;
+      }
       if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) { moved = true; tlx = tx0; tly = ty0; }   // scroll from where the finger went down: the slop distance is not lost
       if (moved && view != VIEW && !ignoreTouch) {
         scrollBy(-(y - tly));
