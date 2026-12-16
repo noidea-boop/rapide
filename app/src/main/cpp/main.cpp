@@ -48,6 +48,7 @@ static const int    kWarm     = 12;    // folder list: pre-decode this many thum
 static const float  kMaxZoom  = 8.f;   // viewer: pinch zoom limit (multiple of the fit-to-screen size)
 static const float  kDoubleTapZoom = 3.f;    // viewer: double-tap zooms to this multiple of the fit size
 static const double kZoomAnimMs    = 220;    // viewer: duration of the double-tap zoom glide
+static const bool   kHiMips    = false;  // viewer: mipmaps for the hi-res zoom texture. Off: no GPU job when it arrives (that job stalled one frame); the texture is then only shown at 2x downscale or less
 static const int64_t kHi      = 1LL << 62;   // tag on an id: this decode is the high-resolution one for zooming
 
 static double nowMs() {
@@ -368,19 +369,7 @@ static GLuint newTex() {
 
 static GLuint upload(const Res& r, GLuint t) {
   if (!t) t = newTex(); else glBindTexture(GL_TEXTURE_2D, t);
-  if ((r.id & kHi) && r.h > 256 && upState == 1) {
-    // The big zoom texture (up to 48 MB) goes up in thin bands with a short pause between them. One huge call keeps the
-    // GPU driver busy for 50-100 ms, and the UI thread's buffer swap waits for it: a dropped frame when the sharp photo arrives.
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.w, r.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    for (int y = 0; y < r.h; y += 128) {
-      int bh = std::min(128, r.h - y);
-      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, r.w, bh, GL_RGBA, GL_UNSIGNED_BYTE, r.px.data() + (size_t) y * r.w * 4);
-      glFlush();
-      std::this_thread::sleep_for(std::chrono::microseconds(500));
-    }
-  } else {
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.w, r.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, r.px.data());
-  }
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.w, r.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, r.px.data());
   return t;
 }
 
@@ -475,7 +464,7 @@ static void processUp(Res& r, std::vector<Rdy>& out) {
   Rdy o{r.id, 0, r.w, r.h, r.full};
   if (r.w > 0) {
     o.t = upload(r, 0);
-    if (r.id & kHi) {   // hi-res zoom texture: mipmaps, so it still looks right when shown smaller than its size
+    if ((r.id & kHi) && kHiMips) {   // hi-res zoom texture: mipmaps, so it still looks right when shown smaller than its size
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
       glGenerateMipmap(GL_TEXTURE_2D);
     }
@@ -1374,7 +1363,10 @@ static void drawView() {
   clampPan();   // also after rotation or when the texture changes
   if (zoom > 1.001f) {
     requestHi();
-    if (hiT.t && hiReqId == id) { t = hiT.t; w = hiT.w; h = hiT.h; }   // sharper decode as soon as it arrives
+    float fw, fh;
+    // Sharper decode as soon as it arrives. Without mipmaps a texture shown much smaller than its size shimmers, so
+    // use it only once it is at most 2x larger than what is on screen; below that zoom the screen-sized texture does the job.
+    if (hiT.t && hiReqId == id && fitSize(fw, fh) && (kHiMips || hiT.w <= 2.f * fw * zoom)) { t = hiT.t; w = hiT.w; h = hiT.h; }
   }
   if (t && w > 0 && h > 0) {
     float s = std::min((float) curW / w, (float) curH / h) * zoom;
