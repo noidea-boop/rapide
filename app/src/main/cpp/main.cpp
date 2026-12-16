@@ -1564,16 +1564,26 @@ static void drawView() {
     if (it != tex.end()) { t = it->second.t; w = it->second.w; h = it->second.h; it->second.use = frameNo; }
   }
   clampPan();   // also after rotation or when the texture changes
+  static int64_t hiShownId = -1;   // photo whose hi-res texture is currently on screen (hysteresis state)
+  float fw = 0, fh = 0;
+  bool fit = fitSize(fw, fh);      // size at zoom 1, from the screen-sized texture: the same for every texture of this photo
   if (zoom > 1.001f) {
     requestHi();
-    float fw, fh;
     // Sharper decode as soon as it arrives. Without mipmaps a texture shown much smaller than its size shimmers, so
-    // use it only once it is at most 2x larger than what is on screen; below that zoom the screen-sized texture does the job.
-    if (hiT.t && hiReqId == id && fitSize(fw, fh) && (kHiMips || hiT.w <= 2.f * fw * zoom)) { t = hiT.t; w = hiT.w; h = hiT.h; }
-  }
+    // use it only once it is at most 2x larger than what is on screen. Hysteresis: once switched on it stays on until
+    // 3x, so a pinch hovering around the threshold does not flip between the two textures every frame.
+    if (hiT.t && hiReqId == id && fit) {
+      float lim = (hiShownId == id ? 3.f : 2.f) * fw * zoom;
+      if (kHiMips || hiT.w <= lim) { t = hiT.t; w = hiT.w; h = hiT.h; hiShownId = id; }
+      else hiShownId = -1;
+    } else hiShownId = -1;
+  } else hiShownId = -1;
   if (t && w > 0 && h > 0) {
-    float s = std::min((float) curW / w, (float) curH / h) * zoom;
-    float dw = w * s, dh = h * s;
+    // Size from the fit size, not from each texture's own pixel size: the screen-sized and the hi-res decode round
+    // to different integer sizes, which at high zoom made the photo jump a few pixels when they were swapped.
+    float dw, dh;
+    if (fit) { dw = fw * zoom; dh = fh * zoom; }
+    else { float s = std::min((float) curW / w, (float) curH / h) * zoom; dw = w * s; dh = h * s; }
     drawTex(t, curW * .5f + panX - dw * .5f, curH * .5f + panY - dh * .5f, dw, dh);
   }
   wantImg(idx);
