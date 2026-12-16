@@ -1289,6 +1289,7 @@ static void touchStep(float x, float y, float x1, float y1) {
 // Before the set of fingers changes or they lift: apply the newest real position as it is, so nothing is lost.
 static void flushTouch() {
   if (tsN == 0) return;
+  if (view == VIEW && pinching) { tsN = 0; return; }   // the pinch is drawn a few ms behind the fingers: jumping to their last position now would be a visible snap at release
   const TS l = tsBuf[tsN - 1];
   tsN = 0;
   touchStep(l.x0, l.y0, l.x1, l.y1);
@@ -1308,10 +1309,22 @@ static void tsSeed(AInputEvent* e, int skip, double t) {
 }
 
 // Once per frame, from frame(): move things to the finger position resampled to this frame.
+// Viewer: the newest finger sample is usually ~15 ms old when a frame starts (measured: 90% of pinch frames had nothing
+// newer than vsync - 5 ms). Asking for "vsync - 5 ms" then just returns the newest sample, and because the panel reports
+// faster than the screen draws, a frame gets one new sample or two: uneven steps, i.e. jiggle. So in the viewer the
+// photo is placed at a fixed delay behind the stream, equal to the peak age of the newest sample, and always interpolated
+// between two real samples: even steps, at no more latency than the photo had before.
+static double rsLag = 0.012;   // viewer resample delay (s), follows the peak age of the newest sample
 static void applyTouch(int64_t vsyncNs) {
   if (!touching || tsN == 0) return;
-  const double st = vsyncNs * 1e-9 - 0.005;   // RESAMPLE_LATENCY
   const TS& last = tsBuf[tsN - 1];
+  double st = vsyncNs * 1e-9 - 0.005;   // RESAMPLE_LATENCY
+  if (view == VIEW) {
+    const double age = vsyncNs * 1e-9 - last.t;
+    if (age > 0 && age < 0.030) rsLag = std::max(age, rsLag - 0.0005);   // peak hold, decays 0.5 ms per frame
+    rsLag = std::min(std::max(rsLag, 0.006), 0.030);
+    st = vsyncNs * 1e-9 - rsLag - 0.001;
+  }
   float x0 = last.x0, y0 = last.y0, x1 = last.x1, y1 = last.y1;
   if (tsN == 1 || st <= tsBuf[0].t) {
     x0 = tsBuf[0].x0; y0 = tsBuf[0].y0; x1 = tsBuf[0].x1; y1 = tsBuf[0].y1;
