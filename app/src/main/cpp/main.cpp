@@ -1072,8 +1072,7 @@ static bool startPinch(AInputEvent* e, int skip) {
 
 // Zoom by the change in finger distance, keeping the image point under the fingers' midpoint under the midpoint
 // (which also pans when the midpoint moves).
-static void pinchMove(AInputEvent* e) {
-  float x0 = AMotionEvent_getX(e, 0), y0 = AMotionEvent_getY(e, 0), x1 = AMotionEvent_getX(e, 1), y1 = AMotionEvent_getY(e, 1);
+static void pinchMoveXY(float x0, float y0, float x1, float y1) {
   float mx = (x0 + x1) * .5f, my = (y0 + y1) * .5f, dist = std::hypot(x1 - x0, y1 - y0);
   float z0 = zoom;
   if (pinchDist > 1.f && dist > 1.f) zoom = std::min(std::max(zoom * dist / pinchDist, kMinZoomFree), kMaxZoomFree);   // 1:1 with the fingers; past 1..kMaxZoom is allowed until they lift
@@ -1082,6 +1081,90 @@ static void pinchMove(AInputEvent* e) {
   panY = (my - cy) - (pinchY - cy - panY) * k;
   pinchX = mx; pinchY = my; pinchDist = dist;
   clampPan();
+}
+
+// ---- touch resampling: what Android's own view system does (InputConsumer) and NativeActivity does not.
+// The touch panel reports at its own rate (60/120/240 Hz) while the screen draws at 90 Hz. Moving the photo or list
+// by the newest finger position at each frame makes the step per frame uneven (one sample, two, none...), and at slow
+// speed that reads as stick-slip, like friction. So the events are only recorded here, and once per frame the finger
+// position at (frame time - 5 ms) is computed: interpolated between the two samples around that time, or, when none
+// is newer, extrapolated by at most min(gap / 2, 8 ms) from the last two. Same constants as Android.
+struct TS { double t; float x0, y0, x1, y1; };   // one touch sample: time (s) and the first two pointers
+static const int kTS = 32;
+static TS tsBuf[kTS];
+static int tsN;
+static void tsAdd(double t, float x0, float y0, float x1, float y1) {
+  if (tsN > 0 && t <= tsBuf[tsN - 1].t) { tsBuf[tsN - 1] = TS{t, x0, y0, x1, y1}; return; }   // same instant: keep the newer
+  if (tsN == kTS) { memmove(tsBuf, tsBuf + 1, (kTS - 1) * sizeof(TS)); tsN--; }
+  tsBuf[tsN++] = TS{t, x0, y0, x1, y1};
+}
+
+// What a finger position does: scroll the list or grid, pan a zoomed photo, or (two fingers) pinch.
+static void touchStep(float x, float y, float x1, float y1) {
+  if (pinching) { pinchMoveXY(x, y, x1, y1); return; }
+  if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) {
+    moved = true;
+    if (view == VIEW) { tlx = x; tly = y; }   // zoomed pan starts from here, like Android's own scrolling: no 8 dp jump in one frame
+    else { tlx = tx0; tly = ty0; }            // lists scroll from where the finger went down: the slop distance is not lost
+  }
+  if (moved && view != VIEW && !ignoreTouch) scrollBy(-(y - tly));
+  if (moved && view == VIEW && zoom > 1.001f && !ignoreTouch && !zaSettle) {   // zoomed in: one finger pans the photo (not while it glides back after a pinch)
+    panX += x - tlx;
+    panY += y - tly;
+    clampPan();
+  }
+  tlx = x;
+  tly = y;
+}
+
+// Before the set of fingers changes or they lift: apply the newest real position as it is, so nothing is lost.
+static void flushTouch() {
+  if (tsN == 0) return;
+  const TS l = tsBuf[tsN - 1];
+  tsN = 0;
+  touchStep(l.x0, l.y0, l.x1, l.y1);
+}
+
+// Start a fresh sample series from the fingers still down (skip = pointer index that just lifted, or -1).
+static void tsSeed(AInputEvent* e, int skip, double t) {
+  tsN = 0;
+  int n = (int) AMotionEvent_getPointerCount(e), a = -1, b = -1;
+  for (int i = 0; i < n && b < 0; i++) {
+    if (i == skip) continue;
+    if (a < 0) a = i; else b = i;
+  }
+  if (a < 0) return;
+  float x0 = AMotionEvent_getX(e, a), y0 = AMotionEvent_getY(e, a);
+  tsAdd(t, x0, y0, b >= 0 ? AMotionEvent_getX(e, b) : x0, b >= 0 ? AMotionEvent_getY(e, b) : y0);
+}
+
+// Once per frame, from frame(): move things to the finger position resampled to this frame.
+static void applyTouch(int64_t vsyncNs) {
+  if (!touching || tsN == 0) return;
+  const double st = vsyncNs * 1e-9 - 0.005;   // RESAMPLE_LATENCY
+  const TS& last = tsBuf[tsN - 1];
+  float x0 = last.x0, y0 = last.y0, x1 = last.x1, y1 = last.y1;
+  if (tsN == 1 || st <= tsBuf[0].t) {
+    x0 = tsBuf[0].x0; y0 = tsBuf[0].y0; x1 = tsBuf[0].x1; y1 = tsBuf[0].y1;
+  } else if (st < last.t) {   // between two real samples: interpolate
+    int i = tsN - 2;
+    while (i > 0 && tsBuf[i].t > st) i--;
+    const TS& a = tsBuf[i];
+    const TS& b = tsBuf[i + 1];
+    float f = (float) ((st - a.t) / (b.t - a.t));
+    x0 = a.x0 + f * (b.x0 - a.x0); y0 = a.y0 + f * (b.y0 - a.y0);
+    x1 = a.x1 + f * (b.x1 - a.x1); y1 = a.y1 + f * (b.y1 - a.y1);
+  } else {                    // nothing newer than the sample time: extrapolate a little from the last two
+    const TS& p = tsBuf[tsN - 2];
+    double d = last.t - p.t;
+    if (d >= 0.002 && d <= 0.020) {
+      double t2 = std::min(st, last.t + std::min(d * 0.5, 0.008));
+      float f = (float) ((t2 - last.t) / d);
+      x0 = last.x0 + f * (last.x0 - p.x0); y0 = last.y0 + f * (last.y0 - p.y0);
+      x1 = last.x1 + f * (last.x1 - p.x1); y1 = last.y1 + f * (last.y1 - p.y1);
+    }
+  }
+  touchStep(x0, y0, x1, y1);
 }
 
 static int32_t onInput(android_app*, AInputEvent* e) {
@@ -1096,40 +1179,30 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       panFling = false; zAnim = false; zaSettle = false;   // a touch catches a gliding photo
       caught = fling;   // touching a moving list stops it, and that touch must not open a photo
       fling = false; lastVs = 0; sC = 0; pushS(x, y, t);
+      tsN = 0; tsAdd(t, x, y, x, y);
       float ed = 24 * dp;   // system gesture zones (back / home)
       sideTouch = x < ed || x > curW - ed;   // side edge: no taps or photo swipes, but vertical scrolling still works
       ignoreTouch = y > curH - 32 * dp;      // bottom edge (home gesture): ignore completely
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
-      if (pinching && AMotionEvent_getPointerCount(e) >= 2) {
-        evMs = AMotionEvent_getEventTime(e) / 1e6;   // keeps the input-latency stat honest during a pinch
-        pinchMove(e);
-        dirty = true;
-        return 1;
-      }
-      if (!moved && std::hypot(x - tx0, y - ty0) > 8 * dp) {
-        moved = true;
-        if (view == VIEW) { tlx = x; tly = y; }   // zoomed pan starts from here, like Android's own scrolling: no 8 dp jump in one frame
-        else { tlx = tx0; tly = ty0; }
-      }   // scroll from where the finger went down: the slop distance is not lost
-      if (moved && view != VIEW && !ignoreTouch) {
-        scrollBy(-(y - tly));
-      }
-      if (moved && view == VIEW && zoom > 1.001f && !ignoreTouch && !zaSettle) {   // zoomed in: one finger pans the photo (not while it glides back after a pinch)
-        panX += x - tlx;
-        panY += y - tly;
-        clampPan();
-      }
+      // Only record here: the list or photo moves once per frame, from the resampled position (applyTouch).
       evMs = AMotionEvent_getEventTime(e) / 1e6;
-      tlx = x;
-      tly = y;
-      for (size_t h = 0, hn = AMotionEvent_getHistorySize(e); h < hn; h++)   // every sample since the last event: better fling velocity
-        pushS(AMotionEvent_getHistoricalX(e, 0, h), AMotionEvent_getHistoricalY(e, 0, h), AMotionEvent_getHistoricalEventTime(e, h) / 1e9);
-      pushS(x, y, t);
+      int pc = (int) AMotionEvent_getPointerCount(e);
+      for (size_t h = 0, hn = AMotionEvent_getHistorySize(e); h < hn; h++) {   // every sample since the last event
+        double ht = AMotionEvent_getHistoricalEventTime(e, h) / 1e9;
+        float hx = AMotionEvent_getHistoricalX(e, 0, h), hy = AMotionEvent_getHistoricalY(e, 0, h);
+        tsAdd(ht, hx, hy, pc >= 2 ? AMotionEvent_getHistoricalX(e, 1, h) : hx, pc >= 2 ? AMotionEvent_getHistoricalY(e, 1, h) : hy);
+        if (!pinching) pushS(hx, hy, ht);   // raw samples: the fling velocity wants the real timing
+      }
+      tsAdd(t, x, y, pc >= 2 ? AMotionEvent_getX(e, 1) : x, pc >= 2 ? AMotionEvent_getY(e, 1) : y);
+      if (!pinching) pushS(x, y, t);
     } else if (action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
+      flushTouch();   // apply the newest position of the old set of fingers first
       if (view == VIEW && !ignoreTouch) startPinch(e, -1);
+      tsSeed(e, -1, t);
     } else if (action == AMOTION_EVENT_ACTION_POINTER_UP) {
+      flushTouch();
+      int up = (int) ((AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
       if (pinching) {
-        int up = (int) ((AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
         if (!startPinch(e, up)) {   // one finger left: it carries on as a pan, from where it is now (no jump)
           int r = up == 0 ? 1 : 0;
           tlx = AMotionEvent_getX(e, r);
@@ -1137,10 +1210,13 @@ static int32_t onInput(android_app*, AInputEvent* e) {
           startSettle();   // the pinch is over: glide back into bounds if it left them
         }
       }
+      tsSeed(e, up, t);
     } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
+      tsN = 0;
       if (pinching) { pinching = false; startSettle(); }
       touching = false;   // the system took the gesture (back/home swipe): do nothing
     } else if (action == AMOTION_EVENT_ACTION_UP) {
+      flushTouch();   // the last real finger position counts, not a resampled one
       touching = false;
       if (pinching) { pinching = false; startSettle(); }
       if (ignoreTouch) {}
@@ -1529,6 +1605,7 @@ static void frame(int64_t vsyncNs) {
   // vsync callback: the frame is then drawn from a finger position one frame old. Reading the queue
   // here makes every frame use the newest finger position.
   if (app->inputQueue) app->inputPollSource.process(app, &app->inputPollSource);
+  applyTouch(vsyncNs);   // finger position resampled to this frame (see the touch resampling block above onInput)
   double t0 = nowMs();
   EGLint w = 0, h = 0;
   eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
