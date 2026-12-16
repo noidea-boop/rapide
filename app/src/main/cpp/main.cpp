@@ -130,8 +130,10 @@ static int hiCap = 4096;         // long-side cap of the hi-res decode (lowered 
 static bool panFling, zAnim;     // pan momentum running / double-tap zoom glide running
 static float pfX0, pfY0, pfDX, pfDY, pfDur;   // pan momentum: start pan, total travel, duration (s)
 static int64_t pfT0;                          // pan momentum: lift-off time (ns, input clock = vsync clock)
-static double zaT0;
-static bool pinching, zaSettle;                      // two fingers are on the photo / the zoom glide is a settle back into bounds
+static double zaT0;   // zoom glide start on the vsync clock (s); -1 = set from the first frame that runs it
+static int pinchFr, pinchHeld;    // pinch diagnostics: frames drawn during a pinch / frames where no newer finger sample existed
+static double pinchWorst;         // pinch diagnostics: longest gap between two drawn frames during a pinch (ms)
+static bool pinching, zaSettle;                     // two fingers are on the photo / the zoom glide is a settle back into bounds
 static float pinchX, pinchY;                         // midpoint of the two fingers
 static float sZ0, sZ1, sPx0, sPy0, sPx1, sPy1;       // settle: start and target zoom/pan
 static double lastTapT;         // time of the previous tap in the viewer (double-tap detection), 0 = none
@@ -946,7 +948,7 @@ static void startZoomAnim(float fx, float fy, float z1) {
   sPx1 = std::min(std::max((fx - cx) - (fx - cx - panX) * k, -mx), mx);   // clamp the TARGET, not every frame: no kinked path
   sPy1 = std::min(std::max((fy - cy) - (fy - cy - panY) * k, -my), my);
   panFling = false; zaSettle = zAnim = true;
-  zaT0 = nowMs();
+  zaT0 = -1;
   dirty = true;
 }
 
@@ -967,12 +969,16 @@ static void startSettle() {
   sZ0 = zoom; sPx0 = panX; sPy0 = panY; sZ1 = tz; sPx1 = tx; sPy1 = ty;
   zaSettle = true;
   zAnim = true;
-  zaT0 = nowMs();
+  zaT0 = -1;
   dirty = true;
 }
 
-static void stepZoomAnim() {
-  float t = (float) ((nowMs() - zaT0) / 1000.0), w = 20.f;
+// Runs on the frame's vsync timestamp, not on the wall clock: the wall clock at the moment the callback happens to
+// run jitters by a few ms, and every ms of jitter is an uneven step of the glide on screen.
+static void stepZoomAnim(int64_t vsyncNs) {
+  const double now = vsyncNs * 1e-9;
+  if (zaT0 < 0) zaT0 = now;   // the glide starts on the first frame it is drawn in
+  float t = std::max(0.f, (float) (now - zaT0)), w = 20.f;
   bool end = t >= 0.45f;
   float e = end ? 1.f : 1.f - (1.f + w * t) * expf(-w * t);   // critically damped: soft start, soft landing
   zoom = end ? sZ1 : sZ0 * powf(sZ1 / sZ0, e);
@@ -1328,6 +1334,7 @@ static void applyTouch(int64_t vsyncNs) {
       x1 = last.x1 + f * (last.x1 - p.x1); y1 = last.y1 + f * (last.y1 - p.y1);
     }
   }
+  if (pinching) { pinchFr++; if (tsN > 1 && st >= last.t) pinchHeld++; }   // held: the newest finger sample is older than this frame
   touchStep(x0, y0, x1, y1);
 }
 
@@ -1676,14 +1683,19 @@ static void drawView() {
   static int64_t hiShownId = -1;   // photo whose hi-res texture is currently on screen (hysteresis state)
   float fw = 0, fh = 0;
   bool fit = fitSize(fw, fh);      // size at zoom 1, from the screen-sized texture: the same for every texture of this photo
+  // While a finger is moving the photo or a glide is running, nothing may change under it: the hi-res decode + GPU upload
+  // and the swap to the other texture (different filtering, so the picture visibly pops) wait until the gesture is over.
+  const bool busy = pinching || zAnim || panFling || (touching && moved);
   if (zoom > 1.001f) {
-    requestHi();
-    // Sharper decode as soon as it arrives. Without mipmaps a texture shown much smaller than its size shimmers, so
-    // use it only once it is at most 2x larger than what is on screen. Hysteresis: once switched on it stays on until
-    // 3x, so a pinch hovering around the threshold does not flip between the two textures every frame.
+    if (!busy) requestHi();
+    // Sharper decode as soon as it arrives (once the gesture is over). Without mipmaps a texture shown much smaller than
+    // its size shimmers, so use it only once it is at most 2x larger than what is on screen. Hysteresis: once switched on
+    // it stays on until 3x, so a zoom hovering around the threshold does not flip between the two textures every frame.
     if (hiT.t && hiReqId == id && fit) {
       float lim = (hiShownId == id ? 3.f : 2.f) * fw * zoom;
-      if (kHiMips || hiT.w <= lim) { t = hiT.t; w = hiT.w; h = hiT.h; hiShownId = id; }
+      bool use = kHiMips || hiT.w <= lim;
+      if (busy) use = (hiShownId == id);   // mid-gesture: keep whichever texture is already on screen
+      if (use) { t = hiT.t; w = hiT.w; h = hiT.h; hiShownId = id; }
       else hiShownId = -1;
     } else hiShownId = -1;
   } else hiShownId = -1;
@@ -1807,6 +1819,11 @@ static void frame(int64_t vsyncNs) {
   // here makes every frame use the newest finger position.
   if (app->inputQueue) app->inputPollSource.process(app, &app->inputPollSource);
   applyTouch(vsyncNs);   // finger position resampled to this frame (see the touch resampling block above onInput)
+  if (!pinching && pinchFr > 0) {   // a pinch just ended: one summary line
+    logf("pinch: %d frames, %d held (no newer finger sample), worst frame gap %.1f ms, zoom now %.2f", pinchFr, pinchHeld, pinchWorst, zoom);
+    pinchFr = pinchHeld = 0;
+    pinchWorst = 0;
+  }
   double t0 = nowMs();
   EGLint w = 0, h = 0;
   eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
@@ -1859,13 +1876,14 @@ static void frame(int64_t vsyncNs) {
   } else {
     panFling = false;
   }
-  if (zAnim && view == VIEW) stepZoomAnim(); else zAnim = false;
+  if (zAnim && view == VIEW) stepZoomAnim(vsyncNs); else zAnim = false;
   if (!dirty) return;
   dirty = false;
   frameNo++;
   {
     double raw = lastVs ? (vsyncNs - lastVs) / 1e6 : 0;
     lastVs = vsyncNs;
+    if (pinching && raw > pinchWorst) pinchWorst = raw;
     if (raw > 1 && raw < 50) {
       stN++;
       if (raw < stMin) stMin = raw;
