@@ -1,14 +1,4 @@
-// Brute-force gallery, v3. NativeActivity + GLES3 + AImageDecoder. One file on purpose.
-// Folder list -> thumbnail grid -> fullscreen. No animation: every pixel of motion is the finger, 1:1, hard-clamped.
-//
-// No Java, no JNI, no toasts. The only output besides photos is the log, and a marker on images that can't be opened.
-//   scanning      opendir/readdir/fstatat on /storage/emulated/0 (parallel walk, no MediaStore)
-//   text          8x16 bitmap font baked into this file, one batched draw call per frame, zero allocations
-//   log           with kStats on, tapping the overlay writes /storage/emulated/0/brute-gallery-log.txt
-//   refresh rate  ANativeWindow_setFrameRate(kTargetHz); the panel's answer is read back via AChoreographer
-//   permission    manual: grant "All files access" yourself (Settings, or
-//                 adb shell appops set dev.brute.gallery MANAGE_EXTERNAL_STORAGE allow). Without it the scan gets
-//                 EACCES, logs it, and the screen stays empty. Returning to the app rescans.
+
 #include <android_native_app_glue.h>
 #include <android/imagedecoder.h>
 #include <android/bitmap.h>
@@ -86,10 +76,11 @@ struct Img { int64_t id; std::string path; int64_t mt; };          // id = 62-bi
 struct Folder { std::string name; std::vector<int> items; };       // items: indexes into imgs
 struct ScanRes { std::vector<Img> imgs; std::vector<Folder> folders; bool denied = false; };
 struct Buf { std::unique_ptr<uint8_t[]> p; size_t n = 0; };        // uninitialised pixel buffer (no memset of 64 MB hi-res decodes)
-struct Job { int idx = 0; uint32_t epoch = 0; int64_t id = 0, mt = 0; std::string path; uint8_t mode = 0; };
+struct Job { int idx = 0; uint32_t epoch = 0; int64_t id = 0, mt = 0; const std::string* path = nullptr; uint8_t mode = 0; };   // path points into `imgs`: dereferenced only under `mu`, and `imgs` is only replaced under `mu` together with every queue holding such pointers
 struct FullReq { int idx = 0, pos = 0; uint32_t epoch = 0; bool hi = false; int w = 0, h = 0; std::string path; uint8_t mode = 0; };
 struct Res { int idx = 0, pos = 0; uint32_t epoch = 0; bool full = false, hi = false; int w = 0, h = 0; Buf px; };
 struct Rdy { int idx, pos; uint32_t epoch; bool full, hi; GLuint t; int w, h; };   // uploaded texture handed back to main; w == 0 -> failed
+struct RdyBatch { std::vector<Rdy> items; GLsync sync = nullptr; };               // one upload batch; main adopts it once `sync` has signalled
 enum { S_NONE, S_REQ, S_READY, S_FAIL };
 struct Slot { GLuint t = 0; uint16_t w = 0, h = 0; uint32_t use = 0; uint8_t st = S_NONE, fl = 0, bad = 0; };   // per image; fl: screen-sized decode requested; bad: that decode failed
 struct FTex { GLuint t = 0; int w = 0, h = 0, idx = -1, pos = 0; };
@@ -124,10 +115,12 @@ static std::vector<Job> warmList;
 static size_t warmPos;
 static std::string cacheDirs[2], logPath, settingsPath;   // cacheDirs: one per ColorMode, fixed after startup
 static std::deque<Res> done;
-static std::vector<Rdy> ready;
+static std::vector<RdyBatch> ready;
+static std::vector<RdyBatch> pending;   // main thread only: batches whose fence has not signalled yet
 static std::vector<GLuint> trash;
 static std::deque<FullReq> fullQ;
 static std::atomic<bool> quitting{false};
+static std::atomic<bool> interacting{false};   // finger down or list coasting: the cache warmers stand down
 static bool scanning, scanReady;
 static ScanRes scanRes;
 static double scanMs;
@@ -855,9 +848,12 @@ static void uploader() {
     for (Res& r : batch) processUp(r, out);
     batch.clear();
     if (!out.empty()) {
-      glFinish();   // contents must be visible to the main context before it draws them
-      upN += (int64_t) nb; upUs += (int64_t) ((nowMs() - u0) * 1000);
-      { std::lock_guard<std::mutex> lk(mu); for (auto& o : out) ready.push_back(o); }
+      // Contents must be visible to the main context before it draws them. A fence the main thread polls does that
+      // without parking this thread in glFinish (which also serialised every batch behind the GPU).
+      GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+      if (fence) glFlush(); else glFinish();
+      upN += (int64_t) nb; upUs += (int64_t) ((nowMs() - u0) * 1000);   // submission time only; the GPU copy is no longer waited for here
+      { std::lock_guard<std::mutex> lk(mu); ready.push_back(RdyBatch{std::move(out), fence}); }
       out.clear();
       ALooper_wake(mainLooper);
     }
@@ -1007,17 +1003,26 @@ static std::string cachePath(const Job& j) {
   return cacheDirs[j.mode] + b;
 }
 
+// Called from the main thread every frame. Turning it off must wake the warmers, and since their predicate reads the flag
+// under `mu`, touch `mu` first so none of them is between its check and its wait.
+static void setInteracting(bool on) {
+  if (interacting.exchange(on) == on || on) return;
+  { std::lock_guard<std::mutex> lk(mu); }
+  cv.notify_all();
+}
+
 static void worker(int id) {
   setpriority(PRIO_PROCESS, gettid(), 10);   // never compete with the UI thread
   const bool warmer = id < 2;                // two workers fill the cache while nothing else is wanted
   for (;;) {
     Job j;
+    std::string jpath;   // copied under mu: the Job's pointer must not be followed after unlocking
     FullReq fr;
     int kind;   // 1 screen-sized decode, 2 thumbnail wanted on screen, 3 cache warm-up
     {
       std::unique_lock<std::mutex> lk(mu);
       cv.wait(lk, [&] {
-        return quitting || !fullQ.empty() || (!wanted.empty() && done.size() < kDoneCap) || (warmer && warmPos < warmList.size());
+        return quitting || !fullQ.empty() || (!wanted.empty() && done.size() < kDoneCap) || (warmer && !interacting && warmPos < warmList.size());
       });
       if (quitting) return;
       if (!fullQ.empty()) {
@@ -1027,9 +1032,11 @@ static void worker(int id) {
       } else if (!wanted.empty() && done.size() < kDoneCap) {
         j = std::move(wanted.front());
         wanted.pop_front();
+        jpath = *j.path;
         kind = 2;
       } else {
         j = warmList[warmPos++];
+        jpath = *j.path;
         kind = 3;
       }
     }
@@ -1038,7 +1045,7 @@ static void worker(int id) {
       struct stat st;
       if (stat(cp.c_str(), &st) != 0) {
         Res w;
-        if (decodeFile(j.path.c_str(), j.mode, true, 0, 0, w)) writeCache(cp, w);
+        if (decodeFile(jpath.c_str(), j.mode, true, 0, 0, w)) writeCache(cp, w);
       }
       continue;
     }
@@ -1058,7 +1065,7 @@ static void worker(int id) {
     } else {
       cp = cachePath(j);
       if (!decodeFile(cp.c_str(), COLOR_DEVICE_DEFAULT, false, 16384, 16384, r)) {   // cache hit: tiny file, no scaling, and no conversion (it was converted before it was cached)
-        if (decodeFile(j.path.c_str(), j.mode, true, 0, 0, r)) cacheMiss = true;
+        if (decodeFile(jpath.c_str(), j.mode, true, 0, 0, r)) cacheMiss = true;
       }
       int64_t us = (int64_t) ((nowMs() - d0) * 1000);
       decN++; decUs += us;
@@ -1316,7 +1323,7 @@ static void setColorMode(ColorMode m) {
     fullQ.clear();
     done.clear();
     warmList.clear();
-    for (size_t i = 0; i < imgs.size(); i++) warmList.push_back(Job{(int) i, epoch, imgs[i].id, imgs[i].mt, imgs[i].path, (uint8_t) colorMode});
+    for (size_t i = 0; i < imgs.size(); i++) warmList.push_back(Job{(int) i, epoch, imgs[i].id, imgs[i].mt, &imgs[i].path, (uint8_t) colorMode});
     warmPos = 0;
   }
   cv.notify_all();
@@ -1499,7 +1506,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
 
 static void onCmd(android_app* a, int32_t cmd) {
   if (cmd == APP_CMD_INIT_WINDOW && a->window) initWindow(a->window);
-  else if (cmd == APP_CMD_TERM_WINDOW) { flingVel = 0; termWindow(); }
+  else if (cmd == APP_CMD_TERM_WINDOW) { flingVel = 0; setInteracting(false); termWindow(); }
   else if (cmd == APP_CMD_RESUME) needScan = true;   // also what follows the permission dialog
   dirty = true;
 }
@@ -1511,6 +1518,7 @@ static void wantImg(int i) { wantIdx.push_back(i); }
 // everything wanted and not already requested/ready/failed is queued in priority order. Dense slot state, no hashing.
 static void publishWanted() {
   std::lock_guard<std::mutex> lk(mu);
+  const bool wasEmpty = wanted.empty();   // workers only sleep on an empty queue (or a full `done`, which the uploader wakes them for)
   for (const Job& j : wanted) slots[j.idx].st = S_NONE;
   wanted.clear();
   for (int i : wantIdx) {
@@ -1518,9 +1526,9 @@ static void publishWanted() {
     if (s.st == S_READY) s.use = frameNo;   // wanted counts as used, or eviction and re-decode chase each other forever
     if (s.st != S_NONE) continue;
     s.st = S_REQ;
-    wanted.push_back(Job{i, epoch, imgs[i].id, imgs[i].mt, imgs[i].path, (uint8_t) colorMode});
+    wanted.push_back(Job{i, epoch, imgs[i].id, imgs[i].mt, &imgs[i].path, (uint8_t) colorMode});
   }
-  if (!wanted.empty()) cv.notify_all();
+  if (wasEmpty && !wanted.empty()) cv.notify_all();
   wantIdx.clear();
 }
 
@@ -1531,8 +1539,21 @@ static bool drain() {
   bool more = false;
   {
     std::lock_guard<std::mutex> lk(mu);
-    rd.swap(ready);
+    for (RdyBatch& b : ready) pending.push_back(std::move(b));
+    ready.clear();
   }
+  size_t nb = 0;
+  for (; nb < pending.size(); nb++) {   // in order; a batch is adopted only once the GPU has finished its uploads
+    RdyBatch& b = pending[nb];
+    if (b.sync) {
+      if (glClientWaitSync(b.sync, 0, 0) == GL_TIMEOUT_EXPIRED) break;
+      glDeleteSync(b.sync);
+      b.sync = nullptr;
+    }
+    for (const Rdy& o : b.items) rd.push_back(o);
+  }
+  pending.erase(pending.begin(), pending.begin() + (std::ptrdiff_t) nb);
+  if (!pending.empty()) dirty = true;   // poll the fence again next frame
   if (upState == 2) {   // fallback: shared context unavailable, upload inline
     static std::vector<Res> b;
     b.clear();
@@ -1632,7 +1653,6 @@ static void applyScan() {
   resident.clear();
   slots.assign(r.imgs.size(), Slot());
   epoch++;
-  imgs = std::move(r.imgs);
   folders = std::move(r.folders);
   {
     std::lock_guard<std::mutex> lk(mu);
@@ -1640,8 +1660,9 @@ static void applyScan() {
     fullQ.clear();
     done.clear();
     warmList.clear();
+    imgs = std::move(r.imgs);   // under mu, in the same section that drops every Job pointing into the old storage
     warmList.reserve(imgs.size());
-    for (size_t i = 0; i < imgs.size(); i++) warmList.push_back(Job{(int) i, epoch, imgs[i].id, imgs[i].mt, imgs[i].path, (uint8_t) colorMode});
+    for (size_t i = 0; i < imgs.size(); i++) warmList.push_back(Job{(int) i, epoch, imgs[i].id, imgs[i].mt, &imgs[i].path, (uint8_t) colorMode});
     warmPos = 0;
   }
   cv.notify_all();
@@ -1861,7 +1882,8 @@ static void frame(int64_t vsyncNs) {
   double pe = nowMs();
   eglSwapBuffers(dpy, surf);
   pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pStat = pe - ps; pSwap = nowMs() - pe;
-  if (touching || flingVel != 0) dirty = true;   // one frame per vsync while a finger is down or the list is coasting
+  if (touching || flingVel != 0 || !pending.empty()) dirty = true;   // one frame per vsync while a finger is down, the list is coasting, or an upload fence is pending
+  setInteracting(touching || flingVel != 0);
 }
 
 static void onVsync(int64_t ns, void*) {
