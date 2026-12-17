@@ -833,7 +833,9 @@ static bool decodeFile(const char* path, bool thumb, int maxW, int maxH, Res& r)
   if (AImageDecoder_createFromFd(fd, &d) == ANDROID_IMAGE_DECODER_SUCCESS) {
     const AImageDecoderHeaderInfo* hi = AImageDecoder_getHeaderInfo(d);
     int w = AImageDecoderHeaderInfo_getWidth(hi), h = AImageDecoderHeaderInfo_getHeight(hi);
-    if (w > 0 && h > 0) {
+    // The default output can be RGBA_F16, RGBA_1010102 or A_8 (HDR/10-bit, 16-bit PNG, grayscale). Everything
+    // downstream (GL upload, cache encoder) assumes 8-bit RGBA, so ask for it before querying the stride.
+    if (w > 0 && h > 0 && AImageDecoder_setAndroidBitmapFormat(d, ANDROID_BITMAP_FORMAT_RGBA_8888) == ANDROID_IMAGE_DECODER_SUCCESS) {
       float s = thumb ? std::min((float) kThumb / std::min(w, h), (float) kThumbMax / std::max(w, h))
                       : std::min((float) maxW / w, (float) maxH / h);
       int tw = w, th = h;
@@ -1705,10 +1707,10 @@ extern "C" void android_main(android_app* a) {
   if (dens > 0 && dens < 1000) dp = dens / 160.f;
 
   const std::string base = a->activity->internalDataPath ? a->activity->internalDataPath : "/data/local/tmp";
-  cacheDir = base + "/c" + std::to_string(kThumb);   // path-hash keyed; the size is in the name so a new size never reuses blurry thumbs
+  cacheDir = base + "/c" + std::to_string(kThumb) + "v2";   // v2: older caches can hold misdecoded (red) thumbs. Path-hash keyed; the size is in the name so a new size never reuses blurry thumbs
   logPath = "/storage/emulated/0/brute-gallery-log.txt";
   mkdir(cacheDir.c_str(), 0755);
-  purgeT = std::thread(purgeOld, std::vector<std::string>{base + "/t", base + "/t" + std::to_string(kThumb)});   // MediaStore-id keyed caches of older builds
+  purgeT = std::thread(purgeOld, std::vector<std::string>{base + "/t", base + "/t" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb)});   // caches of older builds
 
   std::vector<std::thread> ws;
   for (int i = 0; i < kWorkers; i++) ws.emplace_back(worker, i);
