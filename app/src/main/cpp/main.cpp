@@ -87,7 +87,7 @@ struct FTex { GLuint t = 0; int w = 0, h = 0, idx = -1, pos = 0; };
 
 // Color handling. SRGB: the decoder converts every image (Display P3 etc.) to sRGB, which is what we draw in.
 // DEVICE_DEFAULT: no conversion, pixels stay in the file's own color space.
-// The sRGB switch in the grid, for a wide-gamut (Display P3) screen that shows raw pixel values in P3.
+// The sRGB switch in the full view, for a wide-gamut (Display P3) screen that shows raw pixel values in P3.
 // On (COLOR_SRGB): images are converted to Display P3 values while decoding, so sRGB images look like real sRGB on that
 // screen instead of oversaturated. Same idea as mpv's target-prim. Off (COLOR_DEVICE_DEFAULT): no conversion.
 // Each mode has its own disk cache, and every job carries the mode it was created in, so a decode that is still running
@@ -1123,7 +1123,7 @@ static float maxScroll() {
     ch = folders.size() * rowH;
   } else if (view == GRID && curFolder < (int) folders.size()) {
     int n = (int) folders[curFolder].items.size();
-    ch = ((n + cols - 1) / cols) * pitch - gap + 112 * dp;   // room to scroll the last row out from under the sRGB switch
+    ch = ((n + cols - 1) / cols) * pitch - gap;
   }
   return std::max(0.f, ch - curH);
 }
@@ -1330,7 +1330,7 @@ static void setColorMode(ColorMode m) {
   dirty = true;
 }
 
-// The sRGB switch in the grid: bottom right, clear of the side and bottom gesture zones.
+// The sRGB switch in the full view: bottom right, clear of the side and bottom gesture zones.
 static void switchRect(float& x, float& y, float& w, float& h) {
   w = 4.f * 8 * fscale(16) + 90 * dp;
   h = 48 * dp;
@@ -1345,12 +1345,6 @@ static void tap(float x, float y) {
     int r = (int) floorf((y + listScroll) / rowH);
     if (r >= 0 && r < (int) folders.size()) { curFolder = r; view = GRID; gridScroll = 0; }
   } else if (view == GRID && curFolder < (int) folders.size()) {
-    float bx, by, bw, bh;
-    switchRect(bx, by, bw, bh);
-    if (x >= bx && x < bx + bw && y >= by && y < by + bh) {
-      setColorMode(colorMode == COLOR_SRGB ? COLOR_DEVICE_DEFAULT : COLOR_SRGB);
-      return;
-    }
     int c = (int) floorf((x - gx0) / pitch), r = (int) floorf((y + gridScroll) / pitch);
     int i = r * cols + c;
     if (c >= 0 && c < cols && r >= 0 && i < (int) folders[curFolder].items.size()) {
@@ -1359,7 +1353,16 @@ static void tap(float x, float y) {
       viewDir = 1;
       requestFull();
     }
-  } else if (view == VIEW) {   // double tap: instant 1x <-> kDoubleTapZoom around the tap
+  } else if (view == VIEW) {
+    float bx, by, bw, bh;
+    switchRect(bx, by, bw, bh);
+    if (x >= bx && x < bx + bw && y >= by && y < by + bh) {
+      setColorMode(colorMode == COLOR_SRGB ? COLOR_DEVICE_DEFAULT : COLOR_SRGB);
+      clearFulls();    // the screen-sized textures were decoded in the old mode: drop them and decode again
+      requestFull();
+      return;
+    }
+    // double tap: instant 1x <-> kDoubleTapZoom around the tap
     double now = nowMs();
     if (lastTapT > 0 && now - lastTapT < 300 && std::hypot(x - lastTapX, y - lastTapY) < 48 * dp) {
       lastTapT = 0;
@@ -1741,7 +1744,6 @@ static void drawGrid() {
   int ahead = 4 + (int) std::min(24.f, scrollVel / pitch * 0.4f);   // look ahead ~0.4 s at the current finger speed
   for (int k = 1; k <= ahead; k++) pre(scrollDir > 0 ? r1 + k : r0 - k);
   for (int k = 1; k <= 2; k++) pre(scrollDir > 0 ? r0 - k : r1 + k);
-  drawSwitch();
 }
 
 static void drawView() {
@@ -1770,6 +1772,7 @@ static void drawView() {
   wantImg(idx);
   if (viewPos + 1 < (int) items.size()) wantImg(items[viewPos + 1]);
   if (viewPos > 0) wantImg(items[viewPos - 1]);
+  drawSwitch();
 }
 
 static void drawStats() {
