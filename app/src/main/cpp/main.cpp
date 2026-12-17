@@ -1,5 +1,5 @@
 // Brute-force gallery, v3. NativeActivity + GLES3 + AImageDecoder. One file on purpose.
-// Folder list (+ settings) -> thumbnail grid -> fullscreen. No animation: every pixel of motion is the finger, 1:1, hard-clamped.
+// Folder list -> thumbnail grid -> fullscreen. No animation: every pixel of motion is the finger, 1:1, hard-clamped.
 //
 // No Java, no JNI, no toasts. The only output besides photos is the log, and a marker on images that can't be opened.
 //   scanning      opendir/readdir/fstatat on /storage/emulated/0 (parallel walk, no MediaStore)
@@ -96,7 +96,7 @@ struct FTex { GLuint t = 0; int w = 0, h = 0, idx = -1, pos = 0; };
 
 // Color handling. SRGB: the decoder converts every image (Display P3 etc.) to sRGB, which is what we draw in.
 // DEVICE_DEFAULT: no conversion, pixels stay in the file's own color space.
-// Changed from the settings screen. Each mode has its own disk cache, and every job carries the mode it was created in,
+// Changed with the sRGB switch in the grid. Each mode has its own disk cache, and every job carries the mode it was created in,
 // so a decode that is still running during a switch finishes into the right cache.
 enum ColorMode { COLOR_SRGB, COLOR_DEVICE_DEFAULT };
 static ColorMode colorMode = COLOR_SRGB;   // main thread only
@@ -131,7 +131,7 @@ static double scanMs;
 static std::thread upT, scanT, purgeT;
 
 // view state
-enum { LIST, GRID, VIEW, SETTINGS };
+enum { LIST, GRID, VIEW };
 static int view = LIST, curFolder, viewPos, scrollDir = 1, viewDir = 1;
 static float listScroll, gridScroll, scrollVel, prevScroll;
 static bool touching, vsyncPosted, moved;
@@ -151,7 +151,7 @@ static EGLSurface surf = EGL_NO_SURFACE, pb = EGL_NO_SURFACE;
 static EGLContext ctx = EGL_NO_CONTEXT, ctx2 = EGL_NO_CONTEXT;
 static EGLConfig cfg;
 static std::atomic<int> upState{0};   // upload thread: 0 starting, 1 ok, 2 failed (main uploads inline)
-static GLuint prog, tprog, grayTex, fontTex, tvao, tvbo;
+static GLuint prog, tprog, grayTex, offTex, onTex, knobTex, fontTex, tvao, tvbo;
 static GLint uRect, uUV, uScr, tScr;
 
 // viewer
@@ -766,6 +766,16 @@ static void initGL() {
   const uint8_t g[4] = {42, 42, 42, 255};
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, g);
 
+  auto solid = [](uint8_t r, uint8_t gr, uint8_t b) {
+    GLuint t = newTex();
+    const uint8_t c[4] = {r, gr, b, 255};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, c);
+    return t;
+  };
+  offTex = solid(95, 95, 95);
+  onTex = solid(48, 164, 92);
+  knobTex = solid(240, 240, 240);
+
   static uint8_t atlas[112 * 256];   // 32 x 7 cells of 8x16, 1 bit -> 8 bit
   for (int i = 0; i < 224; i++)
     for (int y = 0; y < 16; y++)
@@ -1100,10 +1110,10 @@ static void metrics() {
 static float maxScroll() {
   float ch = 0;
   if (view == LIST) {
-    ch = folders.size() * rowH + 112 * dp;   // room to scroll the last folder out from under the Settings button
+    ch = folders.size() * rowH;
   } else if (view == GRID && curFolder < (int) folders.size()) {
     int n = (int) folders[curFolder].items.size();
-    ch = ((n + cols - 1) / cols) * pitch - gap;
+    ch = ((n + cols - 1) / cols) * pitch - gap + 112 * dp;   // room to scroll the last row out from under the sRGB switch
   }
   return std::max(0.f, ch - curH);
 }
@@ -1242,7 +1252,6 @@ static void clearFulls() {
 static bool goBack() {
   flingVel = 0;   // a coast never carries over to another screen
   if (view == VIEW) { view = GRID; clearFulls(); dirty = true; return true; }
-  if (view == SETTINGS) { view = LIST; dirty = true; return true; }
   if (view == GRID) { view = LIST; if (nowMs() - scanStartMs > kRescanMs) needScan = true; dirty = true; return true; }
   return false;
 }
@@ -1311,48 +1320,27 @@ static void setColorMode(ColorMode m) {
   dirty = true;
 }
 
-// The "Settings" button on the folder list: bottom right, clear of the side and bottom gesture zones.
-static void settingsBtn(float& x, float& y, float& w, float& h) {
-  w = 8.f * 8 * fscale(16) + 32 * dp;
+// The sRGB switch in the grid: bottom right, clear of the side and bottom gesture zones.
+static void switchRect(float& x, float& y, float& w, float& h) {
+  w = 4.f * 8 * fscale(16) + 90 * dp;
   h = 48 * dp;
   x = curW - w - 28 * dp;
   y = curH - h - 48 * dp;
 }
 
-static float optionTop(int i) { return roundf((120 + i * 104) * dp); }
-static float optionH() { return roundf(92 * dp); }
-
-static void drawSettings() {
-  const int big = fscale(20), mid = fscale(16), small = fscale(12);
-  const float pad = roundf(28 * dp);
-  auto chars = [&](int sc, float x) { return std::max(1, (int) ((curW - x - pad) / (8 * sc))); };
-  textRun("< Settings", pad, 40 * dp, big, chars(big, pad));
-  textRun("Colors", pad, 96 * dp, small, chars(small, pad));
-  static const char* name[2] = {"sRGB", "Device default"};
-  static const char* desc[2] = {"Convert every photo to sRGB", "No conversion"};
-  for (int i = 0; i < 2; i++) {
-    const float y = optionTop(i), tx = pad + 40 * dp;
-    if (i == colorMode) drawTex(grayTex, 0, y, (float) curW, optionH());
-    textRun(i == colorMode ? "*" : "-", pad, y + 20 * dp, mid, 1);
-    textRun(name[i], tx, y + 20 * dp, mid, chars(mid, tx));
-    textRun(desc[i], tx, y + 54 * dp, small, chars(small, tx));
-  }
-}
-
 // ------------------------------------------------------------------ input: direct, no velocity, no resampling
 static void tap(float x, float y) {
   if (kStats && ovlW > 0 && x < ovlW && y < ovlH) { writeLog(); return; }
-  if (view == SETTINGS) {
-    if (y < 92 * dp) { goBack(); return; }
-    for (int i = 0; i < 2; i++)
-      if (y >= optionTop(i) && y < optionTop(i) + optionH()) setColorMode((ColorMode) i);
-  } else if (view == LIST) {
-    float bx, by, bw, bh;
-    settingsBtn(bx, by, bw, bh);
-    if (x >= bx && x < bx + bw && y >= by && y < by + bh) { view = SETTINGS; return; }
+  if (view == LIST) {
     int r = (int) floorf((y + listScroll) / rowH);
     if (r >= 0 && r < (int) folders.size()) { curFolder = r; view = GRID; gridScroll = 0; }
   } else if (view == GRID && curFolder < (int) folders.size()) {
+    float bx, by, bw, bh;
+    switchRect(bx, by, bw, bh);
+    if (x >= bx && x < bx + bw && y >= by && y < by + bh) {
+      setColorMode(colorMode == COLOR_SRGB ? COLOR_DEVICE_DEFAULT : COLOR_SRGB);
+      return;
+    }
     int c = (int) floorf((x - gx0) / pitch), r = (int) floorf((y + gridScroll) / pitch);
     int i = r * cols + c;
     if (c >= 0 && c < cols && r >= 0 && i < (int) folders[curFolder].items.size()) {
@@ -1675,18 +1663,23 @@ static void drawCell(int idx, float x, float y, float s) {
   quad(x, y, s, s, u0, v0, u1, v1);
 }
 
-static void drawSettingsBtn() {
-  flushText();   // folder names first, so the button covers them
+static void drawSwitch() {
+  flushText();   // "!" marks of broken tiles first, so the switch covers them
   float x, y, w, h;
-  settingsBtn(x, y, w, h);
+  switchRect(x, y, w, h);
   drawTex(grayTex, x, y, w, h);
   const int sc = fscale(16);
-  textRun("Settings", x + 16 * dp, y + (h - 16.f * sc) * .5f, sc, 8);
+  textRun("sRGB", x + 14 * dp, y + (h - 16.f * sc) * .5f, sc, 4);
+  const bool on = colorMode == COLOR_SRGB;
+  const float tw = roundf(50 * dp), th = roundf(28 * dp), k = roundf(22 * dp), in = (th - k) * .5f;
+  const float tx = x + w - tw - 12 * dp, ty = y + (h - th) * .5f;
+  drawTex(on ? onTex : offTex, tx, ty, tw, th);
+  drawTex(knobTex, on ? tx + tw - k - in : tx + in, ty + in, k, k);
 }
 
 static void drawList() {
   int n = (int) folders.size();
-  if (!n) { drawSettingsBtn(); return; }
+  if (!n) return;
   const float so = listScroll;
   int r0 = std::max(0, (int) floorf(so / rowH));
   int r1 = std::min(n - 1, (int) floorf((so + curH) / rowH));
@@ -1699,7 +1692,6 @@ static void drawList() {
     const auto& items = folders[r].items;   // warm the first thumbs of visible folders: opening one is instant
     for (int k = 0; k < kWarm && k < (int) items.size(); k++) wantImg(items[k]);
   }
-  drawSettingsBtn();
 }
 
 static void drawGrid() {
@@ -1725,6 +1717,7 @@ static void drawGrid() {
   int ahead = 4 + (int) std::min(24.f, scrollVel / pitch * 0.4f);   // look ahead ~0.4 s at the current finger speed
   for (int k = 1; k <= ahead; k++) pre(scrollDir > 0 ? r1 + k : r0 - k);
   for (int k = 1; k <= 2; k++) pre(scrollDir > 0 ? r0 - k : r1 + k);
+  drawSwitch();
 }
 
 static void drawView() {
@@ -1807,7 +1800,7 @@ static void frame(int64_t vsyncNs) {
   }
   applyScan();
   if (drain()) dirty = true;
-  if ((view == GRID || view == VIEW) && curFolder >= (int) folders.size()) view = LIST;
+  if (view != LIST && curFolder >= (int) folders.size()) view = LIST;
   double pb = nowMs();
   if (!dirty) return;
   dirty = false;
@@ -1827,7 +1820,7 @@ static void frame(int64_t vsyncNs) {
     }
   }
   if (touching && moved) { double l = t0 - evMs; if (l >= 0 && l < 200) { latSum += l; latN++; if (l > latMax) latMax = l; } }
-  if (view == LIST || view == GRID) {
+  if (view != VIEW) {
     scrollBy(0);   // re-clamp (rotation, rescan)
     if (!touching && flingVel != 0) {   // coast: exact exponential decay, so the distance doesn't depend on frame rate
       float dt = std::min(std::max((float) (raw / 1000.0), 0.f), kFlingMaxDt);
@@ -1853,7 +1846,6 @@ static void frame(int64_t vsyncNs) {
 
   if (view == LIST) drawList();
   else if (view == GRID) drawGrid();
-  else if (view == SETTINGS) drawSettings();
   else drawView();
   flushText();
   double pc = nowMs();
