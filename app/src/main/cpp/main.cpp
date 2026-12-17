@@ -1,10 +1,10 @@
 // Brute-force gallery, v3. NativeActivity + GLES3 + AImageDecoder. One file on purpose.
 // Folder list -> thumbnail grid -> fullscreen. No animation: every pixel of motion is the finger, 1:1, hard-clamped.
 //
-// No Java, no JNI, no toasts, no on-screen messages. The only output besides photos is the log.
+// No Java, no JNI, no toasts. The only output besides photos is the log, and a marker on images that can't be opened.
 //   scanning      opendir/readdir/fstatat on /storage/emulated/0 (parallel walk, no MediaStore)
 //   text          8x16 bitmap font baked into this file, one batched draw call per frame, zero allocations
-//   log           written to <internalDataPath>/log.txt when you tap the overlay
+//   log           with kStats on, tapping the overlay writes /storage/emulated/0/brute-gallery-log.txt
 //   refresh rate  ANativeWindow_setFrameRate(kTargetHz); the panel's answer is read back via AChoreographer
 //   permission    manual: grant "All files access" yourself (Settings, or
 //                 adb shell appops set dev.brute.gallery MANAGE_EXTERNAL_STORAGE allow). Without it the scan gets
@@ -50,10 +50,11 @@
 #endif
 
 // ------------------------------------------------------------------ tunables
-static const bool    kStats      = true;   // overlay + per-second telemetry log. Tap the overlay to write log.txt
+static const bool    kStats      = false;  // overlay + per-second telemetry log. Tap the overlay to write the log file
 static const char*   kRoot       = "/storage/emulated/0";
 static const int     kThumb      = 320;    // thumbnail short side (px)
 static const int     kThumbMax   = 1024;   // thumbnail long side cap (px)
+static const size_t  kMaxPixels  = 40u * 1000 * 1000;   // refuse any single decode bigger than this (160 MB as RGBA)
 static const size_t  kMaxTex     = 160;    // GPU thumbnail cache (textures)
 static const int     kWorkers    = 3;      // decode threads (the first two also warm the disk cache when idle)
 static const int     kScanThreads = 4;     // parallel directory walkers
@@ -90,8 +91,15 @@ struct FullReq { int idx = 0, pos = 0; uint32_t epoch = 0; bool hi = false; int 
 struct Res { int idx = 0, pos = 0; uint32_t epoch = 0; bool full = false, hi = false; int w = 0, h = 0; Buf px; };
 struct Rdy { int idx, pos; uint32_t epoch; bool full, hi; GLuint t; int w, h; };   // uploaded texture handed back to main; w == 0 -> failed
 enum { S_NONE, S_REQ, S_READY, S_FAIL };
-struct Slot { GLuint t = 0; uint16_t w = 0, h = 0; uint32_t use = 0; uint8_t st = S_NONE, fl = 0; };   // per image; fl: screen-sized decode requested
+struct Slot { GLuint t = 0; uint16_t w = 0, h = 0; uint32_t use = 0; uint8_t st = S_NONE, fl = 0, bad = 0; };   // per image; fl: screen-sized decode requested; bad: that decode failed
 struct FTex { GLuint t = 0; int w = 0, h = 0, idx = -1, pos = 0; };
+
+// Color handling. SRGB: the decoder converts every image (Display P3 etc.) to sRGB, which is what we draw in.
+// DEVICE_DEFAULT: no conversion, pixels stay in the file's own color space.
+// For a future setting: each mode has its own disk cache (see android_main), so a live switch must also update cacheDir
+// and drop the loaded textures. Reading the saved setting before android_main picks cacheDir needs nothing else.
+enum ColorMode { COLOR_SRGB, COLOR_DEVICE_DEFAULT };
+static ColorMode colorMode = COLOR_SRGB;
 
 static android_app* app;
 static ALooper* mainLooper;
@@ -266,6 +274,27 @@ static void scanWalker(ScanCtx& sc, std::vector<Img>& out) {
   }
 }
 
+// Deletes thumbnails whose photo was deleted, moved or edited. Runs on the scan thread, after the result is handed over.
+static void pruneCache(const std::vector<std::string>& keep) {   // keep: sorted cache file names
+  DIR* d = opendir(cacheDir.c_str());
+  if (!d) return;
+  const int dfd = dirfd(d);
+  const time_t now = time(nullptr);
+  while (dirent* e = readdir(d)) {
+    if (quitting) break;
+    const char* n = e->d_name;
+    if (n[0] == '.') continue;
+    const size_t l = strlen(n);
+    if (l > 2 && !strcmp(n + l - 2, ".j")) {
+      if (!std::binary_search(keep.begin(), keep.end(), std::string(n))) unlinkat(dfd, n, 0);
+    } else {   // temp file of a write: remove only if it is old, i.e. left behind by a crash
+      struct stat st;
+      if (fstatat(dfd, n, &st, 0) == 0 && now - st.st_mtime > 3600) unlinkat(dfd, n, 0);
+    }
+  }
+  closedir(d);
+}
+
 static void scanMain() {
   const double s0 = nowMs();
   ScanCtx sc;
@@ -284,6 +313,7 @@ static void scanMain() {
   for (auto& p : parts) for (auto& m : p) r.imgs.push_back(std::move(m));
   // newest first; path breaks ties so the order does not depend on which thread got there first (the "unchanged" check needs that)
   std::sort(r.imgs.begin(), r.imgs.end(), [](const Img& a, const Img& b) { return a.mt != b.mt ? a.mt > b.mt : a.path < b.path; });
+  std::vector<std::string> dirs;             // full path of each folder, parallel to r.folders
   std::unordered_map<std::string, int> fm;   // folders in order of their newest image
   fm.reserve(256);
   for (size_t i = 0; i < r.imgs.size(); i++) {
@@ -295,17 +325,48 @@ static void scanMain() {
       fi = (int) r.folders.size();
       size_t s2 = dir.rfind('/');
       r.folders.push_back(Folder{dir.substr(s2 == std::string::npos ? 0 : s2 + 1), {}});
+      dirs.push_back(dir);
       fm.emplace(std::move(dir), fi);
     } else {
       fi = it->second;
     }
     r.folders[fi].items.push_back((int) i);
   }
+  // Same name in several places: add the parent ("DCIM/Camera"), and if that still collides, the whole path from the root.
+  for (int pass = 0; pass < 2; pass++) {
+    std::unordered_map<std::string, int> count;
+    for (auto& f : r.folders) count[f.name]++;
+    const size_t rootLen = strlen(kRoot);
+    for (size_t i = 0; i < r.folders.size(); i++) {
+      if (count[r.folders[i].name] < 2 || dirs[i].size() <= rootLen) continue;
+      const std::string rel = dirs[i].substr(rootLen + 1);
+      size_t cut = rel.rfind('/');
+      if (pass == 1 || cut == std::string::npos || cut == 0) { r.folders[i].name = "/" + rel; continue; }
+      cut = rel.rfind('/', cut - 1);
+      r.folders[i].name = cut == std::string::npos ? rel : rel.substr(cut + 1);
+    }
+  }
+  std::vector<std::string> keep;
+  const bool prune = !r.denied && !r.imgs.empty() && !quitting;
+  if (prune) {
+    keep.reserve(r.imgs.size());
+    for (const Img& m : r.imgs) {
+      char b[64];
+      snprintf(b, sizeof b, "%llx_%llx.j", (unsigned long long) m.id, (unsigned long long) m.mt);
+      keep.push_back(b);
+    }
+    std::sort(keep.begin(), keep.end());
+  }
   {
     std::lock_guard<std::mutex> lk(mu);
     scanRes = std::move(r);
     scanMs = nowMs() - s0;
     scanReady = true;
+  }
+  ALooper_wake(mainLooper);
+  if (prune) pruneCache(keep);
+  {
+    std::lock_guard<std::mutex> lk(mu);
     scanning = false;
   }
   ALooper_wake(mainLooper);
@@ -825,6 +886,23 @@ static void termWindow() {
 }
 
 // ------------------------------------------------------------------ decode workers
+// Composites premultiplied RGBA over a gray checkerboard, in place. Done at decode time, so the JPEG cache keeps it.
+static void checkerboard(uint8_t* px, int w, int h, size_t stride) {
+  const int cell = std::max(1, (int) lroundf(std::min(w, h) / 24.f));   // relative to the image: same look in grid and viewer
+  for (int y = 0; y < h; y++) {
+    uint8_t* p = px + y * stride;
+    for (int x = 0; x < w; x++, p += 4) {
+      const int a = p[3];
+      if (a == 255) continue;
+      const int bg = ((((x / cell) + (y / cell)) & 1 ? 150 : 110) * (255 - a) + 127) / 255;
+      p[0] = (uint8_t) std::min(255, p[0] + bg);
+      p[1] = (uint8_t) std::min(255, p[1] + bg);
+      p[2] = (uint8_t) std::min(255, p[2] + bg);
+      p[3] = 255;
+    }
+  }
+}
+
 static bool decodeFile(const char* path, bool thumb, int maxW, int maxH, Res& r) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
@@ -836,6 +914,7 @@ static bool decodeFile(const char* path, bool thumb, int maxW, int maxH, Res& r)
     // The default output can be RGBA_F16, RGBA_1010102 or A_8 (HDR/10-bit, 16-bit PNG, grayscale). Everything
     // downstream (GL upload, cache encoder) assumes 8-bit RGBA, so ask for it before querying the stride.
     if (w > 0 && h > 0 && AImageDecoder_setAndroidBitmapFormat(d, ANDROID_BITMAP_FORMAT_RGBA_8888) == ANDROID_IMAGE_DECODER_SUCCESS) {
+      if (colorMode == COLOR_SRGB) AImageDecoder_setDataSpace(d, ADATASPACE_SRGB);   // if unsupported, the file's own space is used
       float s = thumb ? std::min((float) kThumb / std::min(w, h), (float) kThumbMax / std::max(w, h))
                       : std::min((float) maxW / w, (float) maxH / h);
       int tw = w, th = h;
@@ -846,8 +925,9 @@ static bool decodeFile(const char* path, bool thumb, int maxW, int maxH, Res& r)
       }
       size_t stride = AImageDecoder_getMinimumStride(d);
       r.px.n = stride * th;
-      r.px.p.reset(new uint8_t[r.px.n]);   // not zeroed: the decoder writes every byte
-      if (AImageDecoder_decodeImage(d, r.px.p.get(), stride, r.px.n) == ANDROID_IMAGE_DECODER_SUCCESS) {
+      r.px.p.reset((size_t) tw * th <= kMaxPixels ? new (std::nothrow) uint8_t[r.px.n] : nullptr);   // not zeroed: the decoder writes every byte
+      if (r.px.p && AImageDecoder_decodeImage(d, r.px.p.get(), stride, r.px.n) == ANDROID_IMAGE_DECODER_SUCCESS) {
+        if (AImageDecoderHeaderInfo_getAlphaFlags(hi) != ANDROID_BITMAP_FLAGS_ALPHA_OPAQUE) checkerboard(r.px.p.get(), tw, th, stride);
         r.w = tw;
         r.h = th;
         ok = true;
@@ -976,7 +1056,16 @@ static void worker(int id) {
       Res c;
       c.idx = r.idx; c.epoch = r.epoch; c.w = r.w; c.h = r.h;
       c.px.n = r.px.n;
-      c.px.p.reset(new uint8_t[c.px.n]);
+      c.px.p.reset(new (std::nothrow) uint8_t[c.px.n]);
+      if (!c.px.p) {   // no memory for a second copy: show it, skip caching this time
+        {
+          std::lock_guard<std::mutex> lk(mu);
+          done.push_back(std::move(r));
+        }
+        cvUp.notify_one();
+        ALooper_wake(mainLooper);
+        continue;
+      }
       memcpy(c.px.p.get(), r.px.p.get(), c.px.n);
       {
         std::lock_guard<std::mutex> lk(mu);
@@ -1361,6 +1450,7 @@ static void publishWanted() {
   wanted.clear();
   for (int i : wantIdx) {
     Slot& s = slots[i];
+    if (s.st == S_READY) s.use = frameNo;   // wanted counts as used, or eviction and re-decode chase each other forever
     if (s.st != S_NONE) continue;
     s.st = S_REQ;
     wanted.push_back(Job{i, epoch, imgs[i].id, imgs[i].mt, imgs[i].path});
@@ -1406,6 +1496,8 @@ static bool drain() {
         continue;
       }
       slots[o.idx].fl = 0;
+      slots[o.idx].bad = !o.t;
+      if (!o.t) changed = true;   // redraw, so the viewer can say it failed
       bool ok = false;
       if (inView) {
         const auto& items = folders[curFolder].items;
@@ -1493,7 +1585,14 @@ static void applyScan() {
 
 static void drawCell(int idx, float x, float y, float s) {
   Slot& t = slots[idx];
-  if (t.st != S_READY) { drawTex(grayTex, x, y, s, s); return; }
+  if (t.st != S_READY) {
+    drawTex(grayTex, x, y, s, s);
+    if (t.st == S_FAIL) {   // can't be decoded: distinct from "still loading"
+      const int sc = fscale(32);
+      textRun("!", x + (s - 8 * sc) * .5f, y + (s - 16 * sc) * .5f, sc, 1);
+    }
+    return;
+  }
   t.use = frameNo;
   float u0 = 0, v0 = 0, u1 = 1, v1 = 1;   // center-crop to a square
   if (t.w > t.h) { float k = (1.f - (float) t.h / t.w) * .5f; u0 = k; u1 = 1.f - k; }
@@ -1562,6 +1661,10 @@ static void drawView() {
     float s = std::min((float) curW / w, (float) curH / h) * zoom;
     float dw = w * s, dh = h * s;
     drawTex(t, curW * .5f + panX - dw * .5f, curH * .5f + panY - dh * .5f, dw, dh);
+  } else if (slots[idx].bad) {
+    const int sc = fscale(16);
+    const char* msg = "Can't open this image";
+    textRun(msg, (curW - (float) strlen(msg) * 8 * sc) * .5f, (curH - 16.f * sc) * .5f, sc, 64);
   }
   wantImg(idx);
   if (viewPos + 1 < (int) items.size()) wantImg(items[viewPos + 1]);
@@ -1707,10 +1810,11 @@ extern "C" void android_main(android_app* a) {
   if (dens > 0 && dens < 1000) dp = dens / 160.f;
 
   const std::string base = a->activity->internalDataPath ? a->activity->internalDataPath : "/data/local/tmp";
-  cacheDir = base + "/c" + std::to_string(kThumb) + "v2";   // v2: older caches can hold misdecoded (red) thumbs. Path-hash keyed; the size is in the name so a new size never reuses blurry thumbs
+  // Path-hash keyed. Size, version and color mode are in the name, so thumbs made differently are never reused.
+  cacheDir = base + "/c" + std::to_string(kThumb) + "v3" + (colorMode == COLOR_SRGB ? "-srgb" : "-device");
   logPath = "/storage/emulated/0/brute-gallery-log.txt";
   mkdir(cacheDir.c_str(), 0755);
-  purgeT = std::thread(purgeOld, std::vector<std::string>{base + "/t", base + "/t" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb)});   // caches of older builds
+  purgeT = std::thread(purgeOld, std::vector<std::string>{base + "/t", base + "/t" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb) + "v2"});   // caches of older builds
 
   std::vector<std::thread> ws;
   for (int i = 0; i < kWorkers; i++) ws.emplace_back(worker, i);
