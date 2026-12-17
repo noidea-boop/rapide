@@ -96,10 +96,13 @@ struct FTex { GLuint t = 0; int w = 0, h = 0, idx = -1, pos = 0; };
 
 // Color handling. SRGB: the decoder converts every image (Display P3 etc.) to sRGB, which is what we draw in.
 // DEVICE_DEFAULT: no conversion, pixels stay in the file's own color space.
-// Changed with the sRGB switch in the grid. Each mode has its own disk cache, and every job carries the mode it was created in,
-// so a decode that is still running during a switch finishes into the right cache.
+// The sRGB switch in the grid, for a wide-gamut (Display P3) screen that shows raw pixel values in P3.
+// On (COLOR_SRGB): images are converted to Display P3 values while decoding, so sRGB images look like real sRGB on that
+// screen instead of oversaturated. Same idea as mpv's target-prim. Off (COLOR_DEVICE_DEFAULT): no conversion.
+// Each mode has its own disk cache, and every job carries the mode it was created in, so a decode that is still running
+// during a switch finishes into the right cache.
 enum ColorMode { COLOR_SRGB, COLOR_DEVICE_DEFAULT };
-static ColorMode colorMode = COLOR_SRGB;   // main thread only
+static ColorMode colorMode = COLOR_DEVICE_DEFAULT;   // main thread only
 
 static android_app* app;
 static ALooper* mainLooper;
@@ -924,7 +927,7 @@ static bool decodeFile(const char* path, uint8_t mode, bool thumb, int maxW, int
     // The default output can be RGBA_F16, RGBA_1010102 or A_8 (HDR/10-bit, 16-bit PNG, grayscale). Everything
     // downstream (GL upload, cache encoder) assumes 8-bit RGBA, so ask for it before querying the stride.
     if (w > 0 && h > 0 && AImageDecoder_setAndroidBitmapFormat(d, ANDROID_BITMAP_FORMAT_RGBA_8888) == ANDROID_IMAGE_DECODER_SUCCESS) {
-      if (mode == COLOR_SRGB) AImageDecoder_setDataSpace(d, ADATASPACE_SRGB);   // if unsupported, the file's own space is used
+      if (mode == COLOR_SRGB) AImageDecoder_setDataSpace(d, ADATASPACE_DISPLAY_P3);   // if unsupported, the file's own space is used
       float s = thumb ? std::min((float) kThumb / std::min(w, h), (float) kThumbMax / std::max(w, h))
                       : std::min((float) maxW / w, (float) maxH / h);
       int tw = w, th = h;
@@ -1054,7 +1057,7 @@ static void worker(int id) {
       while (us > m && !fdMaxUs.compare_exchange_weak(m, us)) {}
     } else {
       cp = cachePath(j);
-      if (!decodeFile(cp.c_str(), j.mode, false, 16384, 16384, r)) {   // cache hit: tiny file, no scaling
+      if (!decodeFile(cp.c_str(), COLOR_DEVICE_DEFAULT, false, 16384, 16384, r)) {   // cache hit: tiny file, no scaling, and no conversion (it was converted before it was cached)
         if (decodeFile(j.path.c_str(), j.mode, true, 0, 0, r)) cacheMiss = true;
       }
       int64_t us = (int64_t) ((nowMs() - d0) * 1000);
@@ -1285,7 +1288,7 @@ static void writeLog() {
 // ------------------------------------------------------------------ settings
 static void loadSettings() {
   if (FILE* f = fopen(settingsPath.c_str(), "r")) {
-    if (fgetc(f) == '1') colorMode = COLOR_DEVICE_DEFAULT;
+    if (fgetc(f) == '0') colorMode = COLOR_SRGB;
     fclose(f);
   }
 }
@@ -1888,13 +1891,13 @@ extern "C" void android_main(android_app* a) {
 
   const std::string base = a->activity->internalDataPath ? a->activity->internalDataPath : "/data/local/tmp";
   // Path-hash keyed. Size, version and color mode are in the name, so thumbs made differently are never reused.
-  cacheDirs[COLOR_SRGB] = base + "/c" + std::to_string(kThumb) + "v3-srgb";
-  cacheDirs[COLOR_DEVICE_DEFAULT] = base + "/c" + std::to_string(kThumb) + "v3-device";
-  settingsPath = base + "/color_mode";
+  cacheDirs[COLOR_SRGB] = base + "/c" + std::to_string(kThumb) + "v4-srgb";
+  cacheDirs[COLOR_DEVICE_DEFAULT] = base + "/c" + std::to_string(kThumb) + "v4-device";
+  settingsPath = base + "/srgb_switch";   // new name: the old setting meant something else
   loadSettings();
   logPath = "/storage/emulated/0/brute-gallery-log.txt";
   for (const std::string& dir : cacheDirs) mkdir(dir.c_str(), 0755);
-  purgeT = std::thread(purgeOld, std::vector<std::string>{base + "/t", base + "/t" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb) + "v2"});   // caches of older builds
+  purgeT = std::thread(purgeOld, std::vector<std::string>{base + "/t", base + "/t" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb) + "v2", base + "/c" + std::to_string(kThumb) + "v3-srgb", base + "/c" + std::to_string(kThumb) + "v3-device"});   // caches of older builds
 
   std::vector<std::thread> ws;
   for (int i = 0; i < kWorkers; i++) ws.emplace_back(worker, i);
