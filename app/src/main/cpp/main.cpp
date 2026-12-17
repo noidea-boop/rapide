@@ -1,5 +1,5 @@
 // Brute-force gallery, v3. NativeActivity + GLES3 + AImageDecoder. One file on purpose.
-// Folder list -> thumbnail grid -> fullscreen. No animation: every pixel of motion is the finger, 1:1, hard-clamped.
+// Folder list (+ settings) -> thumbnail grid -> fullscreen. No animation: every pixel of motion is the finger, 1:1, hard-clamped.
 //
 // No Java, no JNI, no toasts. The only output besides photos is the log, and a marker on images that can't be opened.
 //   scanning      opendir/readdir/fstatat on /storage/emulated/0 (parallel walk, no MediaStore)
@@ -86,8 +86,8 @@ struct Img { int64_t id; std::string path; int64_t mt; };          // id = 62-bi
 struct Folder { std::string name; std::vector<int> items; };       // items: indexes into imgs
 struct ScanRes { std::vector<Img> imgs; std::vector<Folder> folders; bool denied = false; };
 struct Buf { std::unique_ptr<uint8_t[]> p; size_t n = 0; };        // uninitialised pixel buffer (no memset of 64 MB hi-res decodes)
-struct Job { int idx = 0; uint32_t epoch = 0; int64_t id = 0, mt = 0; std::string path; };
-struct FullReq { int idx = 0, pos = 0; uint32_t epoch = 0; bool hi = false; int w = 0, h = 0; std::string path; };
+struct Job { int idx = 0; uint32_t epoch = 0; int64_t id = 0, mt = 0; std::string path; uint8_t mode = 0; };
+struct FullReq { int idx = 0, pos = 0; uint32_t epoch = 0; bool hi = false; int w = 0, h = 0; std::string path; uint8_t mode = 0; };
 struct Res { int idx = 0, pos = 0; uint32_t epoch = 0; bool full = false, hi = false; int w = 0, h = 0; Buf px; };
 struct Rdy { int idx, pos; uint32_t epoch; bool full, hi; GLuint t; int w, h; };   // uploaded texture handed back to main; w == 0 -> failed
 enum { S_NONE, S_REQ, S_READY, S_FAIL };
@@ -96,10 +96,10 @@ struct FTex { GLuint t = 0; int w = 0, h = 0, idx = -1, pos = 0; };
 
 // Color handling. SRGB: the decoder converts every image (Display P3 etc.) to sRGB, which is what we draw in.
 // DEVICE_DEFAULT: no conversion, pixels stay in the file's own color space.
-// For a future setting: each mode has its own disk cache (see android_main), so a live switch must also update cacheDir
-// and drop the loaded textures. Reading the saved setting before android_main picks cacheDir needs nothing else.
+// Changed from the settings screen. Each mode has its own disk cache, and every job carries the mode it was created in,
+// so a decode that is still running during a switch finishes into the right cache.
 enum ColorMode { COLOR_SRGB, COLOR_DEVICE_DEFAULT };
-static ColorMode colorMode = COLOR_SRGB;
+static ColorMode colorMode = COLOR_SRGB;   // main thread only
 
 static android_app* app;
 static ALooper* mainLooper;
@@ -119,7 +119,7 @@ static std::condition_variable cv, cvUp;
 static std::deque<Job> wanted;
 static std::vector<Job> warmList;
 static size_t warmPos;
-static std::string cacheDir, logPath;
+static std::string cacheDirs[2], logPath, settingsPath;   // cacheDirs: one per ColorMode, fixed after startup
 static std::deque<Res> done;
 static std::vector<Rdy> ready;
 static std::vector<GLuint> trash;
@@ -131,7 +131,7 @@ static double scanMs;
 static std::thread upT, scanT, purgeT;
 
 // view state
-enum { LIST, GRID, VIEW };
+enum { LIST, GRID, VIEW, SETTINGS };
 static int view = LIST, curFolder, viewPos, scrollDir = 1, viewDir = 1;
 static float listScroll, gridScroll, scrollVel, prevScroll;
 static bool touching, vsyncPosted, moved;
@@ -275,7 +275,7 @@ static void scanWalker(ScanCtx& sc, std::vector<Img>& out) {
 }
 
 // Deletes thumbnails whose photo was deleted, moved or edited. Runs on the scan thread, after the result is handed over.
-static void pruneCache(const std::vector<std::string>& keep) {   // keep: sorted cache file names
+static void pruneCache(const std::string& cacheDir, const std::vector<std::string>& keep) {   // keep: sorted cache file names
   DIR* d = opendir(cacheDir.c_str());
   if (!d) return;
   const int dfd = dirfd(d);
@@ -364,7 +364,7 @@ static void scanMain() {
     scanReady = true;
   }
   ALooper_wake(mainLooper);
-  if (prune) pruneCache(keep);
+  if (prune) for (const std::string& dir : cacheDirs) pruneCache(dir, keep);
   {
     std::lock_guard<std::mutex> lk(mu);
     scanning = false;
@@ -903,7 +903,7 @@ static void checkerboard(uint8_t* px, int w, int h, size_t stride) {
   }
 }
 
-static bool decodeFile(const char* path, bool thumb, int maxW, int maxH, Res& r) {
+static bool decodeFile(const char* path, uint8_t mode, bool thumb, int maxW, int maxH, Res& r) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   AImageDecoder* d = nullptr;
@@ -914,7 +914,7 @@ static bool decodeFile(const char* path, bool thumb, int maxW, int maxH, Res& r)
     // The default output can be RGBA_F16, RGBA_1010102 or A_8 (HDR/10-bit, 16-bit PNG, grayscale). Everything
     // downstream (GL upload, cache encoder) assumes 8-bit RGBA, so ask for it before querying the stride.
     if (w > 0 && h > 0 && AImageDecoder_setAndroidBitmapFormat(d, ANDROID_BITMAP_FORMAT_RGBA_8888) == ANDROID_IMAGE_DECODER_SUCCESS) {
-      if (colorMode == COLOR_SRGB) AImageDecoder_setDataSpace(d, ADATASPACE_SRGB);   // if unsupported, the file's own space is used
+      if (mode == COLOR_SRGB) AImageDecoder_setDataSpace(d, ADATASPACE_SRGB);   // if unsupported, the file's own space is used
       float s = thumb ? std::min((float) kThumb / std::min(w, h), (float) kThumbMax / std::max(w, h))
                       : std::min((float) maxW / w, (float) maxH / h);
       int tw = w, th = h;
@@ -991,7 +991,7 @@ static void purgeOld(std::vector<std::string> dirs) {
 static std::string cachePath(const Job& j) {
   char b[64];
   snprintf(b, sizeof b, "/%llx_%llx.j", (unsigned long long) j.id, (unsigned long long) j.mt);
-  return cacheDir + b;
+  return cacheDirs[j.mode] + b;
 }
 
 static void worker(int id) {
@@ -1025,7 +1025,7 @@ static void worker(int id) {
       struct stat st;
       if (stat(cp.c_str(), &st) != 0) {
         Res w;
-        if (decodeFile(j.path.c_str(), true, 0, 0, w)) writeCache(cp, w);
+        if (decodeFile(j.path.c_str(), j.mode, true, 0, 0, w)) writeCache(cp, w);
       }
       continue;
     }
@@ -1037,15 +1037,15 @@ static void worker(int id) {
     double d0 = nowMs();
     if (kind == 1) {
       r.pos = fr.pos; r.full = true; r.hi = fr.hi;
-      decodeFile(fr.path.c_str(), false, fr.w, fr.h, r);
+      decodeFile(fr.path.c_str(), fr.mode, false, fr.w, fr.h, r);
       int64_t us = (int64_t) ((nowMs() - d0) * 1000);
       fdN++; fdUs += us;
       int64_t m = fdMaxUs.load();
       while (us > m && !fdMaxUs.compare_exchange_weak(m, us)) {}
     } else {
       cp = cachePath(j);
-      if (!decodeFile(cp.c_str(), false, 16384, 16384, r)) {   // cache hit: tiny file, no scaling
-        if (decodeFile(j.path.c_str(), true, 0, 0, r)) cacheMiss = true;
+      if (!decodeFile(cp.c_str(), j.mode, false, 16384, 16384, r)) {   // cache hit: tiny file, no scaling
+        if (decodeFile(j.path.c_str(), j.mode, true, 0, 0, r)) cacheMiss = true;
       }
       int64_t us = (int64_t) ((nowMs() - d0) * 1000);
       decN++; decUs += us;
@@ -1100,7 +1100,7 @@ static void metrics() {
 static float maxScroll() {
   float ch = 0;
   if (view == LIST) {
-    ch = folders.size() * rowH;
+    ch = folders.size() * rowH + 112 * dp;   // room to scroll the last folder out from under the Settings button
   } else if (view == GRID && curFolder < (int) folders.size()) {
     int n = (int) folders[curFolder].items.size();
     ch = ((n + cols - 1) / cols) * pitch - gap;
@@ -1190,7 +1190,7 @@ static void requestHi() {
   hiReqIdx = idx;
   {
     std::lock_guard<std::mutex> lk(mu);
-    fullQ.push_front(FullReq{idx, viewPos, epoch, true, hiCap, hiCap, imgs[idx].path});
+    fullQ.push_front(FullReq{idx, viewPos, epoch, true, hiCap, hiCap, imgs[idx].path, (uint8_t) colorMode});
   }
   cv.notify_all();
 }
@@ -1223,7 +1223,7 @@ static void requestFull() {
       int idx = items[pos];
       if (fullFor(idx) || slots[idx].fl) continue;
       slots[idx].fl = 1;
-      fullQ.push_back(FullReq{idx, pos, epoch, false, curW, curH, imgs[idx].path});
+      fullQ.push_back(FullReq{idx, pos, epoch, false, curW, curH, imgs[idx].path, (uint8_t) colorMode});
     }
   }
   if (curReady) lg("viewer: current already decoded (instant)");
@@ -1242,6 +1242,7 @@ static void clearFulls() {
 static bool goBack() {
   flingVel = 0;   // a coast never carries over to another screen
   if (view == VIEW) { view = GRID; clearFulls(); dirty = true; return true; }
+  if (view == SETTINGS) { view = LIST; dirty = true; return true; }
   if (view == GRID) { view = LIST; if (nowMs() - scanStartMs > kRescanMs) needScan = true; dirty = true; return true; }
   return false;
 }
@@ -1272,10 +1273,83 @@ static void writeLog() {
   dirty = true;
 }
 
+// ------------------------------------------------------------------ settings
+static void loadSettings() {
+  if (FILE* f = fopen(settingsPath.c_str(), "r")) {
+    if (fgetc(f) == '1') colorMode = COLOR_DEVICE_DEFAULT;
+    fclose(f);
+  }
+}
+
+static void saveSettings() {
+  const std::string tmp = settingsPath + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "w");
+  if (!f) return;
+  bool ok = fputc(colorMode == COLOR_DEVICE_DEFAULT ? '1' : '0', f) != EOF;
+  ok = (fclose(f) == 0) && ok;
+  if (ok) rename(tmp.c_str(), settingsPath.c_str()); else unlink(tmp.c_str());
+}
+
+static void setColorMode(ColorMode m) {
+  if (m == colorMode) return;
+  colorMode = m;
+  saveSettings();
+  for (int i : resident) trashTex(slots[i].t);
+  resident.clear();
+  slots.assign(imgs.size(), Slot());
+  epoch++;   // anything still decoding in the old mode is dropped on arrival
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    wanted.clear();
+    fullQ.clear();
+    done.clear();
+    warmList.clear();
+    for (size_t i = 0; i < imgs.size(); i++) warmList.push_back(Job{(int) i, epoch, imgs[i].id, imgs[i].mt, imgs[i].path, (uint8_t) colorMode});
+    warmPos = 0;
+  }
+  cv.notify_all();
+  dirty = true;
+}
+
+// The "Settings" button on the folder list: bottom right, clear of the side and bottom gesture zones.
+static void settingsBtn(float& x, float& y, float& w, float& h) {
+  w = 8.f * 8 * fscale(16) + 32 * dp;
+  h = 48 * dp;
+  x = curW - w - 28 * dp;
+  y = curH - h - 48 * dp;
+}
+
+static float optionTop(int i) { return roundf((120 + i * 104) * dp); }
+static float optionH() { return roundf(92 * dp); }
+
+static void drawSettings() {
+  const int big = fscale(20), mid = fscale(16), small = fscale(12);
+  const float pad = roundf(28 * dp);
+  auto chars = [&](int sc, float x) { return std::max(1, (int) ((curW - x - pad) / (8 * sc))); };
+  textRun("< Settings", pad, 40 * dp, big, chars(big, pad));
+  textRun("Colors", pad, 96 * dp, small, chars(small, pad));
+  static const char* name[2] = {"sRGB", "Device default"};
+  static const char* desc[2] = {"Convert every photo to sRGB", "No conversion"};
+  for (int i = 0; i < 2; i++) {
+    const float y = optionTop(i), tx = pad + 40 * dp;
+    if (i == colorMode) drawTex(grayTex, 0, y, (float) curW, optionH());
+    textRun(i == colorMode ? "*" : "-", pad, y + 20 * dp, mid, 1);
+    textRun(name[i], tx, y + 20 * dp, mid, chars(mid, tx));
+    textRun(desc[i], tx, y + 54 * dp, small, chars(small, tx));
+  }
+}
+
 // ------------------------------------------------------------------ input: direct, no velocity, no resampling
 static void tap(float x, float y) {
   if (kStats && ovlW > 0 && x < ovlW && y < ovlH) { writeLog(); return; }
-  if (view == LIST) {
+  if (view == SETTINGS) {
+    if (y < 92 * dp) { goBack(); return; }
+    for (int i = 0; i < 2; i++)
+      if (y >= optionTop(i) && y < optionTop(i) + optionH()) setColorMode((ColorMode) i);
+  } else if (view == LIST) {
+    float bx, by, bw, bh;
+    settingsBtn(bx, by, bw, bh);
+    if (x >= bx && x < bx + bw && y >= by && y < by + bh) { view = SETTINGS; return; }
     int r = (int) floorf((y + listScroll) / rowH);
     if (r >= 0 && r < (int) folders.size()) { curFolder = r; view = GRID; gridScroll = 0; }
   } else if (view == GRID && curFolder < (int) folders.size()) {
@@ -1453,7 +1527,7 @@ static void publishWanted() {
     if (s.st == S_READY) s.use = frameNo;   // wanted counts as used, or eviction and re-decode chase each other forever
     if (s.st != S_NONE) continue;
     s.st = S_REQ;
-    wanted.push_back(Job{i, epoch, imgs[i].id, imgs[i].mt, imgs[i].path});
+    wanted.push_back(Job{i, epoch, imgs[i].id, imgs[i].mt, imgs[i].path, (uint8_t) colorMode});
   }
   if (!wanted.empty()) cv.notify_all();
   wantIdx.clear();
@@ -1576,7 +1650,7 @@ static void applyScan() {
     done.clear();
     warmList.clear();
     warmList.reserve(imgs.size());
-    for (size_t i = 0; i < imgs.size(); i++) warmList.push_back(Job{(int) i, epoch, imgs[i].id, imgs[i].mt, imgs[i].path});
+    for (size_t i = 0; i < imgs.size(); i++) warmList.push_back(Job{(int) i, epoch, imgs[i].id, imgs[i].mt, imgs[i].path, (uint8_t) colorMode});
     warmPos = 0;
   }
   cv.notify_all();
@@ -1601,9 +1675,18 @@ static void drawCell(int idx, float x, float y, float s) {
   quad(x, y, s, s, u0, v0, u1, v1);
 }
 
+static void drawSettingsBtn() {
+  flushText();   // folder names first, so the button covers them
+  float x, y, w, h;
+  settingsBtn(x, y, w, h);
+  drawTex(grayTex, x, y, w, h);
+  const int sc = fscale(16);
+  textRun("Settings", x + 16 * dp, y + (h - 16.f * sc) * .5f, sc, 8);
+}
+
 static void drawList() {
   int n = (int) folders.size();
-  if (!n) return;
+  if (!n) { drawSettingsBtn(); return; }
   const float so = listScroll;
   int r0 = std::max(0, (int) floorf(so / rowH));
   int r1 = std::min(n - 1, (int) floorf((so + curH) / rowH));
@@ -1616,6 +1699,7 @@ static void drawList() {
     const auto& items = folders[r].items;   // warm the first thumbs of visible folders: opening one is instant
     for (int k = 0; k < kWarm && k < (int) items.size(); k++) wantImg(items[k]);
   }
+  drawSettingsBtn();
 }
 
 static void drawGrid() {
@@ -1723,7 +1807,7 @@ static void frame(int64_t vsyncNs) {
   }
   applyScan();
   if (drain()) dirty = true;
-  if (view != LIST && curFolder >= (int) folders.size()) view = LIST;
+  if ((view == GRID || view == VIEW) && curFolder >= (int) folders.size()) view = LIST;
   double pb = nowMs();
   if (!dirty) return;
   dirty = false;
@@ -1743,7 +1827,7 @@ static void frame(int64_t vsyncNs) {
     }
   }
   if (touching && moved) { double l = t0 - evMs; if (l >= 0 && l < 200) { latSum += l; latN++; if (l > latMax) latMax = l; } }
-  if (view != VIEW) {
+  if (view == LIST || view == GRID) {
     scrollBy(0);   // re-clamp (rotation, rescan)
     if (!touching && flingVel != 0) {   // coast: exact exponential decay, so the distance doesn't depend on frame rate
       float dt = std::min(std::max((float) (raw / 1000.0), 0.f), kFlingMaxDt);
@@ -1769,6 +1853,7 @@ static void frame(int64_t vsyncNs) {
 
   if (view == LIST) drawList();
   else if (view == GRID) drawGrid();
+  else if (view == SETTINGS) drawSettings();
   else drawView();
   flushText();
   double pc = nowMs();
@@ -1811,9 +1896,12 @@ extern "C" void android_main(android_app* a) {
 
   const std::string base = a->activity->internalDataPath ? a->activity->internalDataPath : "/data/local/tmp";
   // Path-hash keyed. Size, version and color mode are in the name, so thumbs made differently are never reused.
-  cacheDir = base + "/c" + std::to_string(kThumb) + "v3" + (colorMode == COLOR_SRGB ? "-srgb" : "-device");
+  cacheDirs[COLOR_SRGB] = base + "/c" + std::to_string(kThumb) + "v3-srgb";
+  cacheDirs[COLOR_DEVICE_DEFAULT] = base + "/c" + std::to_string(kThumb) + "v3-device";
+  settingsPath = base + "/color_mode";
+  loadSettings();
   logPath = "/storage/emulated/0/brute-gallery-log.txt";
-  mkdir(cacheDir.c_str(), 0755);
+  for (const std::string& dir : cacheDirs) mkdir(dir.c_str(), 0755);
   purgeT = std::thread(purgeOld, std::vector<std::string>{base + "/t", base + "/t" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb) + "v2"});   // caches of older builds
 
   std::vector<std::thread> ws;
