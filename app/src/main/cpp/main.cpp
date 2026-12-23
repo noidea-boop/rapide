@@ -1481,6 +1481,8 @@ static void touchStep(float x, float y) {
   tly = y;
 }
 
+// event delivery counters, reset per pinch. [0] = handled by the looper, [1] = by the read inside frame()
+static int evN[2], smpN, leftN; static double lateSum[2], lateMax[2]; static bool inFrameRead;
 // Pinch recorder: one line per gesture in /storage/emulated/0/rapide-zoom.txt
 static void pinchLog(int64_t vs) {
   static bool on, sharp;
@@ -1497,6 +1499,7 @@ static void pinchLog(int64_t vs) {
     int64_t ev = std::max(a.t[a.head], b.t[b.head]);
     if (!on) {
       on = true; sharp = hiT.t != 0; frames = late = 0; begin = vs; fingerT = 0; up0 = upN;
+      evN[0] = evN[1] = smpN = leftN = 0; lateSum[0] = lateSum[1] = lateMax[0] = lateMax[1] = 0;
       ageSum = ageMax = errSum = errMax = gapMax = 0; delay = -1; z0 = zoom; d0 = d;
       return;
     }
@@ -1520,6 +1523,8 @@ static void pinchLog(int64_t vs) {
     fprintf(f, "ms %.0f zoom %.2f>%.2f | frames %d late %d worst %.1f period %.1f | age %.1f/%.1f | err%% %.1f/%.1f | start %.1f | uploads %lld sharpAtStart %d\n",
             (vs - begin) / 1e6, z0, zoom, frames, late, gapMax, period / 1e6, ageSum / frames, ageMax,
             errSum / frames, errMax, delay, (long long) (upN - up0), (int) sharp);
+    fprintf(f, "  events looper %d late %.1f/%.1f | frame %d late %.1f/%.1f | samples %d | leftInQueue %d\n",
+            evN[0], lateSum[0] / std::max(evN[0], 1), lateMax[0], evN[1], lateSum[1] / std::max(evN[1], 1), lateMax[1], smpN, leftN);
     fclose(f);
   }
 }
@@ -1545,6 +1550,11 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     int action = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
     float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
     int64_t et = AMotionEvent_getEventTime(e);
+    if (action == AMOTION_EVENT_ACTION_MOVE && pinching) {
+      int w = inFrameRead; double late = nowMs() - et / 1e6;
+      evN[w]++; lateSum[w] += late; lateMax[w] = std::max(lateMax[w], late);
+      smpN += 1 + (int) AMotionEvent_getHistorySize(e);
+    }
     int idx = AMotionEvent_getAction(e) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
     for (size_t i = 0; i < AMotionEvent_getPointerCount(e); i++) {
       Track& k = tr[AMotionEvent_getPointerId(e, i) & 15];
@@ -1919,7 +1929,10 @@ static void frame(int64_t vsyncNs) {
   if (surf == EGL_NO_SURFACE) return;
   // Touch events wait in the input queue until the looper gets to them, which can be right AFTER this vsync callback.
   // Reading the queue here makes every frame draw the newest finger position.
-  if (app->inputQueue) app->inputPollSource.process(app, &app->inputPollSource);
+  if (app->inputQueue) {
+    inFrameRead = true; app->inputPollSource.process(app, &app->inputPollSource); inFrameRead = false;
+    if (AInputQueue_hasEvents(app->inputQueue) > 0) leftN++;
+  }
   double t0 = nowMs();
   EGLint w = 0, h = 0;
   eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
