@@ -850,6 +850,7 @@ static void drawTex(GLuint t, float x, float y, float w, float h) {
 }
 
 // ------------------------------------------------------------------ upload thread
+static std::atomic<bool> viewerTouch{false};   // finger down on a photo
 static void processUp(Res& r, std::vector<Rdy>& out) {
   Rdy o{r.idx, r.pos, r.epoch, r.full, r.hi, 0, r.w, r.h};
   const double u1 = nowMs();
@@ -892,7 +893,10 @@ static void uploader() {
     if (!tr.empty()) { glDeleteTextures((GLsizei) tr.size(), tr.data()); tr.clear(); }
     double u0 = nowMs();
     size_t nb = batch.size();
-    for (Res& r : batch) processUp(r, out);
+    for (Res& r : batch) {
+      while (r.hi && viewerTouch && !quitting) usleep(4000);   // the big upload stalls the GPU: never during a gesture
+      processUp(r, out);
+    }
     batch.clear();
     if (!out.empty()) {
       // Contents must be visible to the main context before it draws them. A fence the main thread polls does that
@@ -1101,6 +1105,7 @@ static void worker(int id) {
     r.idx = kind == 1 ? fr.idx : j.idx;
     bool cacheMiss = false;
     std::string cp;
+    setpriority(PRIO_PROCESS, gettid(), kind == 1 ? 0 : 10);   // the photo being viewed gets normal priority, background thumbs stay low
     double d0 = nowMs();
     if (kind == 1) {
       r.pos = fr.pos; r.full = true; r.hi = fr.hi;
@@ -1294,6 +1299,25 @@ static void resetZoom() {
 }
 
 // Zoomed in: the screen-sized decode is too soft, so ask once for a big one (long side up to hiCap).
+// 1 = progressive JPEG, 0 = baseline, -1 = not a JPEG / unknown (walks the segment headers only)
+static int progressive(const char* path) {
+  FILE* f = fopen(path, "rb");
+  if (!f) return -1;
+  int res = -1;
+  if (fgetc(f) == 0xFF && fgetc(f) == 0xD8) {
+    while (fgetc(f) == 0xFF) {
+      int m = fgetc(f);
+      while (m == 0xFF) m = fgetc(f);
+      if (m == 0xC2) { res = 1; break; }
+      if (m == 0xC0 || m == 0xC1) { res = 0; break; }
+      int a = fgetc(f), b = fgetc(f);
+      if (b == EOF || fseek(f, ((a << 8) | b) - 2, SEEK_CUR) != 0) break;
+    }
+  }
+  fclose(f);
+  return res;
+}
+
 static void requestHi() {
   const auto& items = folders[curFolder].items;
   if (viewPos < 0 || viewPos >= (int) items.size()) return;
@@ -1538,7 +1562,7 @@ static void pinchLog(int64_t vs) {
   static float z0, d0;
   int64_t gap = prev ? vs - prev : 0;
   prev = vs;
-  if (gap > 2000000 && gap < period) period = gap;
+  if (gap > 6000000 && gap < period) period = gap;
   if (touching && pinching) {
     const Track &a = tr[pidA], &b = tr[pidB];
     float d = std::hypot(b.x[b.head] - a.x[a.head], b.y[b.head] - a.y[a.head]);
@@ -1930,7 +1954,7 @@ static void drawView() {
       stage = 2;
       struct stat st{}; stat(imgs[idx].path.c_str(), &st);
       if (FILE* f = fopen("/storage/emulated/0/rapide-load.txt", "a")) {
-        fprintf(f, "file %.1f MB | screen %.0f ms | zoom-sharp %.0f ms | %dx%d | wait %d decode %d upload %d\n", st.st_size / 1e6, scr, nowMs() - t0, hiT.w, hiT.h, hiWaitMs.load(), hiDecMs.load(), hiUpMs.load());
+        fprintf(f, "file %.1f MB | screen %.0f ms | zoom-sharp %.0f ms | %dx%d | wait %d decode %d upload %d | progressive %d convert %d | %s\n", st.st_size / 1e6, scr, nowMs() - t0, hiT.w, hiT.h, hiWaitMs.load(), hiDecMs.load(), hiUpMs.load(), progressive(imgs[idx].path.c_str()), (int) (colorMode == COLOR_SRGB), imgs[idx].path.c_str() + imgs[idx].path.rfind('/') + 1);
         fclose(f);
       }
     }
@@ -2079,6 +2103,7 @@ static void frame(int64_t vsyncNs) {
   eglSwapBuffers(dpy, surf);
   pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pStat = pe - ps; pSwap = nowMs() - pe;
   if (touching || flingVel != 0 || panX_f.dur > 0 || panY_f.dur > 0 || !pending.empty()) dirty = true;   // one frame per vsync while a finger is down, the list is coasting, or an upload fence is pending
+  viewerTouch = touching && view == VIEW;
   setInteracting(view == VIEW || touching || flingVel != 0 || panX_f.dur > 0 || panY_f.dur > 0);   // no cache warming while viewing
 }
 
