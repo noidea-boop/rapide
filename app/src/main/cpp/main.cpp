@@ -290,24 +290,9 @@ static void pruneCache(const std::string& cacheDir, const std::vector<std::strin
   closedir(d);
 }
 
-static void scanMain() {
-  const double s0 = nowMs();
-  ScanCtx sc;
-  sc.stack.push_back(kRoot);
-  std::vector<std::vector<Img>> parts(kScanThreads);
-  std::vector<std::thread> hs;
-  for (int i = 1; i < kScanThreads; i++) hs.emplace_back(scanWalker, std::ref(sc), std::ref(parts[i]));
-  scanWalker(sc, parts[0]);
-  for (auto& t : hs) t.join();
+static std::string idxPath;   // last scan's photo list, so startup doesn't wait for a walk
 
-  ScanRes r;
-  r.denied = sc.denied;
-  size_t total = 0;
-  for (auto& p : parts) total += p.size();
-  r.imgs.reserve(total);
-  for (auto& p : parts) for (auto& m : p) r.imgs.push_back(std::move(m));
-  // newest first; path breaks ties so the order does not depend on which thread got there first (the "unchanged" check needs that)
-  std::sort(r.imgs.begin(), r.imgs.end(), [](const Img& a, const Img& b) { return a.mt != b.mt ? a.mt > b.mt : a.path < b.path; });
+static void buildFolders(ScanRes& r) {
   std::vector<std::string> dirs;             // full path of each folder, parallel to r.folders
   std::unordered_map<std::string, int> fm;   // folders in order of their newest image
   fm.reserve(256);
@@ -341,6 +326,61 @@ static void scanMain() {
       r.folders[i].name = cut == std::string::npos ? rel : rel.substr(cut + 1);
     }
   }
+}
+
+static void saveIndex(const std::vector<Img>& v) {
+  if (v.empty()) { remove(idxPath.c_str()); return; }
+  const std::string tmp = idxPath + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "wb");
+  if (!f) return;
+  for (const Img& m : v) { fprintf(f, "%lld %s", (long long) m.mt, m.path.c_str()); fputc(0, f); }
+  bool ok = !ferror(f);
+  if (fclose(f) == 0 && ok) rename(tmp.c_str(), idxPath.c_str());
+}
+
+static void loadIndex() {
+  FILE* f = fopen(idxPath.c_str(), "rb");
+  if (!f) return;
+  ScanRes r;
+  std::string rec;
+  for (int c; (c = fgetc(f)) != EOF;) {
+    if (c) { rec += (char) c; continue; }
+    const size_t sp = rec.find(' ');
+    if (sp != std::string::npos) {
+      std::string path = rec.substr(sp + 1);
+      const int64_t id = hashPath(path);
+      r.imgs.push_back(Img{id, std::move(path), (int64_t) strtoll(rec.c_str(), nullptr, 10)});
+    }
+    rec.clear();
+  }
+  fclose(f);
+  if (r.imgs.empty()) return;
+  buildFolders(r);   // saved already sorted, newest first
+  std::lock_guard<std::mutex> lk(mu);
+  scanRes = std::move(r);
+  scanReady = true;
+}
+
+static void scanMain() {
+  const double s0 = nowMs();
+  ScanCtx sc;
+  sc.stack.push_back(kRoot);
+  std::vector<std::vector<Img>> parts(kScanThreads);
+  std::vector<std::thread> hs;
+  for (int i = 1; i < kScanThreads; i++) hs.emplace_back(scanWalker, std::ref(sc), std::ref(parts[i]));
+  scanWalker(sc, parts[0]);
+  for (auto& t : hs) t.join();
+
+  ScanRes r;
+  r.denied = sc.denied;
+  size_t total = 0;
+  for (auto& p : parts) total += p.size();
+  r.imgs.reserve(total);
+  for (auto& p : parts) for (auto& m : p) r.imgs.push_back(std::move(m));
+  // newest first; path breaks ties so the order does not depend on which thread got there first (the "unchanged" check needs that)
+  std::sort(r.imgs.begin(), r.imgs.end(), [](const Img& a, const Img& b) { return a.mt != b.mt ? a.mt > b.mt : a.path < b.path; });
+  buildFolders(r);
+  if (!r.denied && !quitting) saveIndex(r.imgs);
   std::vector<std::string> keep;
   const bool prune = !r.denied && !r.imgs.empty() && !quitting;
   if (prune) {
@@ -2057,6 +2097,8 @@ extern "C" void android_main(android_app* a) {
   loadSettings();
   logPath = "/storage/emulated/0/brute-gallery-log.txt";
   for (const std::string& dir : cacheDirs) mkdir(dir.c_str(), 0755);
+  idxPath = base + "/index";
+  loadIndex();
   purgeT = std::thread(purgeOld, std::vector<std::string>{base + "/t", base + "/t" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb), base + "/c" + std::to_string(kThumb) + "v2", base + "/c" + std::to_string(kThumb) + "v3-srgb", base + "/c" + std::to_string(kThumb) + "v3-device"});   // caches of older builds
 
   std::vector<std::thread> ws;
