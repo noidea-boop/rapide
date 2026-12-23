@@ -131,11 +131,10 @@ enum { LIST, GRID, VIEW };
 static int view = LIST, curFolder, viewPos, scrollDir = 1, viewDir = 1;
 static float listScroll, gridScroll, scrollVel, prevScroll;
 static bool touching, vsyncPosted, moved;
+struct Fling { float dist, dur, prev; };
+static Fling listF; static int64_t listT;
 static float flingVel;                // signed px/s, + = scrolling down the content. Tracked while dragging, coasted after release
 static bool caughtFling;              // this touch stopped a coast, so it must not also count as a tap
-static float velY[32];                // ring of recent finger positions
-static double velT[32], velMoveT;     // their event times (ms), and when the finger last actually moved
-static int velHead, velN;
 static int64_t lastVs;
 static int curW, curH, cols = 3;
 static float gap = 2, cellSz = 100, pitch = 102, rowH = 160, gx0;   // whole pixels: see metrics()
@@ -1134,33 +1133,76 @@ static void scrollBy(float d) {
   if (d != 0) scrollDir = d > 0 ? 1 : -1;
 }
 
-static void velAdd(float y, double t) {
-  if (!velN || fabsf(y - velY[(velHead + 31) & 31]) >= 1.f) velMoveT = t;
-  velY[velHead] = y;
-  velT[velHead] = t;
-  velHead = (velHead + 1) & 31;
-  if (velN < 32) velN++;
+struct Track { float x[32], y[32]; int64_t t[32]; int head, n; bool down; };
+static Track tr[16];
+static void add(Track& k, float x, float y, int64_t t) {
+  k.head = (k.head + 1) & 31; k.x[k.head] = x; k.y[k.head] = y; k.t[k.head] = t; if (k.n < 32) k.n++;
 }
-
-static void velReset(float y, double t) {
-  velN = 0;
-  flingVel = 0;
-  velAdd(y, t);
+// Finger position at time t: interpolate, or extrapolate at most 8 ms past the newest sample.
+static void at(const Track& k, int64_t t, float& x, float& y) {
+  int b = k.head; x = k.x[b]; y = k.y[b];
+  if (k.n < 2) return;
+  int a = (b + 31) & 31;
+  for (int i = 2; i < k.n && k.t[a] > t; i++) { b = a; a = (a + 31) & 31; }
+  if (k.t[b] <= k.t[a]) return;
+  float f = (float)(std::min<int64_t>(t, k.t[b] + 8000000) - k.t[a]) / (float)(k.t[b] - k.t[a]);
+  f = std::max(f, 0.f);
+  x = k.x[a] + (k.x[b] - k.x[a]) * f; y = k.y[a] + (k.y[b] - k.y[a]) * f;
 }
-
-static float velocity() {   // signed scroll speed over the last kVelWindowMs
-  int nw = (velHead + 31) & 31, old = nw;
-  for (int k = 1; k < velN; k++) {
-    int j = (nw + 32 - k) & 31;
-    if (velT[nw] - velT[j] > kVelWindowMs) break;
-    old = j;
+// Android feel, reimplemented from AOSP's OverScroller spline and LSQ2 VelocityTracker
+// (Copyright The Android Open Source Project, Apache License 2.0: http://www.apache.org/licenses/LICENSE-2.0).
+static float spline[101];
+static void initSpline() {
+  const float P1 = .175f, P2 = .35f;
+  for (int i = 0; i < 100; i++) {
+    float lo = 0, hi = 1, x = 0, c = 0;
+    for (int k = 0; k < 30; k++) {
+      x = (lo + hi) / 2; c = 3 * x * (1 - x);
+      if (c * ((1 - x) * P1 + x * P2) + x * x * x > i / 100.f) hi = x; else lo = x;
+    }
+    spline[i] = c * ((1 - x) * .5f + x) + x * x * x;
   }
-  double dt = velT[nw] - velT[old];
-  if (dt < 4) return 0;
-  float v = (float) ((velY[old] - velY[nw]) / (dt / 1000.0)), mx = kFlingMaxVel * dp;
-  return std::min(std::max(v, -mx), mx);
+  spline[100] = 1;
 }
-
+static Fling makeFling(float v) {
+  if (std::fabs(v) < 50 * dp) return {0, 0, 0};
+  const float rate = std::log(.78f) / std::log(.9f), k = .015f * 9.80665f * 39.37f * dp * 160 * .84f;
+  float l = std::log(.35f * std::fabs(v) / k);
+  return {std::copysign(k * std::exp(rate / (rate - 1) * l), v), (int)(1000 * std::exp(l / (rate - 1))) / 1000.f, 0};
+}
+static float step(Fling& f, float t) {
+  if (f.dur <= 0) return 0;
+  float u = std::min(std::max(t / f.dur, 0.f), 1.f) * 100; int i = std::min((int)u, 99);
+  float pos = f.dist * (spline[i] + (u - i) * (spline[i + 1] - spline[i])), d = pos - f.prev;
+  f.prev = pos; if (u >= 100) f.dur = 0;
+  return d;
+}
+// Fit p = a + b*t + c*t^2 to the last 100 ms (20 samples at most); b is the velocity at release.
+static float lsq2(const Track& k, const float* p) {
+  double s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, r0 = 0, r1 = 0, r2 = 0;
+  int64_t newest = k.t[k.head], later = newest;
+  for (int i = 0; i < k.n && i < 20; i++) {
+    int j = (k.head + 32 - i) & 31;
+    if (newest - k.t[j] > 100000000 || later - k.t[j] > 40000000) break;
+    if (i && k.t[j] == later) continue;
+    later = k.t[j];
+    double t = (k.t[j] - newest) / 1e9, v = p[j] - p[k.head];
+    s0++; s1 += t; s2 += t * t; s3 += t * t * t; s4 += t * t * t * t; r0 += v; r1 += v * t; r2 += v * t * t;
+  }
+  double det = s0 * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2);
+  if (s0 >= 3 && std::fabs(det) > 1e-12)
+    return (float)((s0 * (r1 * s4 - s3 * r2) - r0 * (s1 * s4 - s3 * s2) + s2 * (s1 * r2 - r1 * s2)) / det);
+  double d = s0 * s2 - s1 * s1;
+  return d > 1e-12 ? (float)((s0 * r1 - s1 * r0) / d) : 0.f;
+}
+static int actId, pidA, pidB; static bool fresh, frozen;
+static Fling panX_f, panY_f; static int64_t panT;
+static float releaseVel(const Track& k, const float* p, int64_t up) {
+  Track q = k; q.head = (k.head + 31) & 31; q.n--;   // the lift-off event is not a movement
+  if (q.n < 2 || up - q.t[q.head] > 40000000) return 0;
+  float lim = kFlingMaxVel * dp;
+  return (float)(int)std::min(std::max(lsq2(q, p == k.x ? q.x : q.y), -lim), lim);
+}
 static int viewIdx() { return folders[curFolder].items[viewPos]; }
 
 static FTex* fullFor(int idx) {
@@ -1195,6 +1237,7 @@ static void clampPan() {
 
 static void resetZoom() {
   zoom = 1; panX = panY = 0;
+  panX_f.dur = panY_f.dur = 0;
   lastTapT = 0;
   if (hiT.t) trashTex(hiT.t);
   hiT = FTex();
@@ -1338,7 +1381,7 @@ static void switchRect(float& x, float& y, float& w, float& h) {
   y = curH - h - 48 * dp;
 }
 
-// ------------------------------------------------------------------ input: direct, no velocity, no resampling
+// ------------------------------------------------------------------ input: resampled once per frame, Android-style fling
 static void tap(float x, float y) {
   if (kStats && ovlW > 0 && x < ovlW && y < ovlH) { writeLog(); return; }
   if (view == LIST) {
@@ -1394,6 +1437,7 @@ static bool startPinch(AInputEvent* e, int skip) {
   pinchX = (x0 + x1) * .5f;
   pinchY = (y0 + y1) * .5f;
   pinchDist = std::hypot(x1 - x0, y1 - y0);
+  pidA = AMotionEvent_getPointerId(e, a) & 15; pidB = AMotionEvent_getPointerId(e, b) & 15;
   pinching = true;
   gestureZoom = true;
   moved = true;
@@ -1431,15 +1475,39 @@ static void touchStep(float x, float y) {
   tly = y;
 }
 
+// Once per vsync: move by where the fingers were 5 ms ago.
+static void motionStep(int64_t now) {
+  if (!touching || frozen) return;
+  float x, y, x2, y2;
+  if (pinching) {
+    at(tr[pidA], now - 5000000, x, y); at(tr[pidB], now - 5000000, x2, y2);
+    pinchMove(x, y, x2, y2);
+  } else if (moved) {
+    at(tr[actId], now - 5000000, x, y);
+    if (fresh) { tlx = x; tly = y; fresh = false; }
+    touchStep(x, y);
+  }
+}
+
 static int32_t onInput(android_app*, AInputEvent* e) {
   int type = AInputEvent_getType(e);
   if (type == AINPUT_EVENT_TYPE_MOTION) {
     int action = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK;
     float x = AMotionEvent_getX(e, 0), y = AMotionEvent_getY(e, 0);
+    int64_t et = AMotionEvent_getEventTime(e);
+    int idx = AMotionEvent_getAction(e) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    for (size_t i = 0; i < AMotionEvent_getPointerCount(e); i++) {
+      Track& k = tr[AMotionEvent_getPointerId(e, i) & 15];
+      if (action == AMOTION_EVENT_ACTION_DOWN || (action == AMOTION_EVENT_ACTION_POINTER_DOWN && (int) i == idx)) k.n = 0;
+      for (size_t h = 0; h < AMotionEvent_getHistorySize(e); h++)
+        add(k, AMotionEvent_getHistoricalX(e, i, h), AMotionEvent_getHistoricalY(e, i, h), AMotionEvent_getHistoricalEventTime(e, h));
+      add(k, AMotionEvent_getX(e, i), AMotionEvent_getY(e, i), et);
+    }
     if (action == AMOTION_EVENT_ACTION_DOWN) {
       tx0 = tlx = x; ty0 = tly = y;
-      caughtFling = flingVel != 0;
-      velReset(y, AMotionEvent_getEventTime(e) / 1e6);   // also stops any coast, right here
+      caughtFling = flingVel != 0 || panX_f.dur > 0 || panY_f.dur > 0;
+      flingVel = 0; listF.dur = panX_f.dur = panY_f.dur = 0;   // a touch kills any coast for good
+      actId = AMotionEvent_getPointerId(e, 0) & 15; frozen = false; fresh = true;
       moved = false; touching = true; pinching = false; gestureZoom = false;
       panStartX = panX;
       float ed = 24 * dp;   // system gesture zones (back / home)
@@ -1448,31 +1516,17 @@ static int32_t onInput(android_app*, AInputEvent* e) {
       lastVs = 0;
     } else if (action == AMOTION_EVENT_ACTION_MOVE) {
       evMs = AMotionEvent_getEventTime(e) / 1e6;
-      if (pinching) {
-        if (AMotionEvent_getPointerCount(e) >= 2)
-          pinchMove(x, y, AMotionEvent_getX(e, 1), AMotionEvent_getY(e, 1));
-      } else {
-        touchStep(x, y);
-        if (view != VIEW) {
-          velAdd(y, evMs);
-          flingVel = (moved && !ignoreTouch) ? velocity() : 0.f;
-        }
-      }
+      if (!pinching && !frozen && !moved &&
+          std::hypot(x - tx0, y - ty0) > (view == VIEW && zoom > 1.001f ? 3 : 8) * dp) { moved = true; fresh = true; }
     } else if (action == AMOTION_EVENT_ACTION_POINTER_DOWN) {
-      if (view == VIEW && !ignoreTouch) startPinch(e, -1);
+      if (view != VIEW) frozen = true;   // second finger: no scroll or fling until all fingers lift
+      else if (!ignoreTouch) startPinch(e, -1);
     } else if (action == AMOTION_EVENT_ACTION_POINTER_UP) {
       int up = (int) ((AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
       if (pinching && !startPinch(e, up)) {   // one finger left: it carries on as a pan from where it is, no jump
-        int r = up == 0 ? 1 : 0;
-        tlx = AMotionEvent_getX(e, r);
-        tly = AMotionEvent_getY(e, r);
+        actId = AMotionEvent_getPointerId(e, up == 0 ? 1 : 0) & 15;
+        moved = true; fresh = true;
         panStartX = panX;
-      }
-      if (view != VIEW && up == 0 && AMotionEvent_getPointerCount(e) >= 2) {   // handoff: follow the other finger, no jump
-        tlx = AMotionEvent_getX(e, 1);
-        tly = AMotionEvent_getY(e, 1);
-        moved = true;
-        velReset(tly, AMotionEvent_getEventTime(e) / 1e6);
       }
     } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
       touching = false;   // the system took the gesture (back/home swipe)
@@ -1481,8 +1535,14 @@ static int32_t onInput(android_app*, AInputEvent* e) {
     } else if (action == AMOTION_EVENT_ACTION_UP) {
       touching = false;
       pinching = false;
-      if (view == VIEW || !moved || ignoreTouch || fabsf(flingVel) <= kFlingMinVel * dp ||
-          AMotionEvent_getEventTime(e) / 1e6 - velMoveT > kVelPauseMs) flingVel = 0;
+      flingVel = 0;
+      if (moved && !ignoreTouch && !frozen) {
+        const Track& k = tr[actId];
+        float vx = releaseVel(k, k.x, et), vy = releaseVel(k, k.y, et);
+        if (view != VIEW) {
+          if (fabsf(vy) > kFlingMinVel * dp) { listF = makeFling(vy); listT = et; flingVel = -vy; }
+        } else if (zoom > 1.001f && !gestureZoom) { panX_f = makeFling(vx); panY_f = makeFling(vy); panT = et; }
+      }
       if (ignoreTouch) {}
       else if (!moved) { if (!sideTouch && !caughtFling) tap(x, y); }
       else if (view == VIEW) {
@@ -1829,6 +1889,7 @@ static void frame(int64_t vsyncNs) {
   if (drain()) dirty = true;
   if (view != LIST && curFolder >= (int) folders.size()) view = LIST;
   double pb = nowMs();
+  motionStep(vsyncNs);
   if (!dirty) return;
   dirty = false;
   frameNo++;
@@ -1847,16 +1908,20 @@ static void frame(int64_t vsyncNs) {
     }
   }
   if (touching && moved) { double l = t0 - evMs; if (l >= 0 && l < 200) { latSum += l; latN++; if (l > latMax) latMax = l; } }
+  if (view == VIEW && !touching && (panX_f.dur > 0 || panY_f.dur > 0)) {
+    float u = std::max((vsyncNs - panT) / 1e9f, 0.f);
+    panX += step(panX_f, u); panY += step(panY_f, u); clampPan(); dirty = true;
+  }
   if (view != VIEW) {
     scrollBy(0);   // re-clamp (rotation, rescan)
     if (!touching && flingVel != 0) {   // coast: exact exponential decay, so the distance doesn't depend on frame rate
       float dt = std::min(std::max((float) (raw / 1000.0), 0.f), kFlingMaxDt);
-      float next = flingVel * expf(-kFlingFriction * dt);
-      scrollBy((flingVel - next) / kFlingFriction);
-      flingVel = next;
+      float d = step(listF, std::max((vsyncNs - listT) / 1e9f, 0.f));
+      scrollBy(-d);
+      if (dt > 0 && d != 0) flingVel = -d / dt;
       float pos = view == LIST ? listScroll : gridScroll;
-      if (fabsf(flingVel) < kFlingStopVel * dp || (flingVel < 0 && pos <= 0) || (flingVel > 0 && pos >= maxScroll()))
-        flingVel = 0;   // slow enough, or hit an edge: stop dead
+      if (listF.dur <= 0 || (flingVel < 0 && pos <= 0) || (flingVel > 0 && pos >= maxScroll()))
+        flingVel = 0;   // finished, or hit an edge: stop dead
     }
     float cur = view == LIST ? listScroll : gridScroll;
     scrollVel = (!touching && flingVel != 0) ? fabsf(flingVel)
@@ -1885,8 +1950,8 @@ static void frame(int64_t vsyncNs) {
   double pe = nowMs();
   eglSwapBuffers(dpy, surf);
   pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pStat = pe - ps; pSwap = nowMs() - pe;
-  if (touching || flingVel != 0 || !pending.empty()) dirty = true;   // one frame per vsync while a finger is down, the list is coasting, or an upload fence is pending
-  setInteracting(touching || flingVel != 0);
+  if (touching || flingVel != 0 || panX_f.dur > 0 || panY_f.dur > 0 || !pending.empty()) dirty = true;   // one frame per vsync while a finger is down, the list is coasting, or an upload fence is pending
+  setInteracting(touching || flingVel != 0 || panX_f.dur > 0 || panY_f.dur > 0);
 }
 
 static void onVsync(int64_t ns, void*) {
@@ -1909,6 +1974,7 @@ extern "C" void android_main(android_app* a) {
   tStart = nowMs();
   app = a;
   a->onAppCmd = onCmd;
+  initSpline();
   a->onInputEvent = onInput;
   mainLooper = ALooper_forThread();
   int dens = AConfiguration_getDensity(a->config);
