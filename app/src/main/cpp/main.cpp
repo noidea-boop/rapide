@@ -1916,6 +1916,19 @@ static void drawView() {
   if (FTex* f = fullFor(idx)) { t = f->t; w = f->w; h = f->h; }
   else if (slots[idx].st == S_READY) { Slot& s = slots[idx]; t = s.t; w = s.w; h = s.h; s.use = frameNo; }
   clampPan();   // also after rotation or when the texture changes
+  {   // load timing: ms from a photo becoming current until each sharpness level can be drawn
+    static int last = -1, stage; static double t0, scr;
+    if (idx != last) { last = idx; t0 = nowMs(); scr = -1; stage = 0; }
+    if (stage == 0 && fullFor(idx)) { scr = nowMs() - t0; stage = 1; }
+    if (stage == 1 && hiT.t && hiReqIdx == idx) {
+      stage = 2;
+      struct stat st{}; stat(imgs[idx].path.c_str(), &st);
+      if (FILE* f = fopen("/storage/emulated/0/rapide-load.txt", "a")) {
+        fprintf(f, "file %.1f MB | screen %.0f ms | zoom-sharp %.0f ms | %dx%d\n", st.st_size / 1e6, scr, nowMs() - t0, hiT.w, hiT.h);
+        fclose(f);
+      }
+    }
+  }
   if (zoom > 1.001f || (!touching && fullFor(idx))) requestHi();   // ready before the first pinch
   if (zoom > 1.001f && hiT.t && hiReqIdx == idx) { t = hiT.t; w = hiT.w; h = hiT.h; }
   if (t && w > 0 && h > 0) {
@@ -2060,7 +2073,7 @@ static void frame(int64_t vsyncNs) {
   eglSwapBuffers(dpy, surf);
   pDrain = pb - pa; pDraw = pc - pb; pPub = pd - pc; pStat = pe - ps; pSwap = nowMs() - pe;
   if (touching || flingVel != 0 || panX_f.dur > 0 || panY_f.dur > 0 || !pending.empty()) dirty = true;   // one frame per vsync while a finger is down, the list is coasting, or an upload fence is pending
-  setInteracting(touching || flingVel != 0 || panX_f.dur > 0 || panY_f.dur > 0);
+  setInteracting(view == VIEW || touching || flingVel != 0 || panX_f.dur > 0 || panY_f.dur > 0);   // no cache warming while viewing
 }
 
 static void onVsync(int64_t ns, void*) {
