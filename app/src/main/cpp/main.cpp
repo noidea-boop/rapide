@@ -1481,6 +1481,49 @@ static void touchStep(float x, float y) {
   tly = y;
 }
 
+// Pinch recorder: one line per gesture in /storage/emulated/0/rapide-zoom.txt
+static void pinchLog(int64_t vs) {
+  static bool on, sharp;
+  static int frames, late;
+  static int64_t prev, period = 1000000000, begin, fingerT, up0;
+  static double ageSum, ageMax, errSum, errMax, gapMax, delay;
+  static float z0, d0;
+  int64_t gap = prev ? vs - prev : 0;
+  prev = vs;
+  if (gap > 2000000 && gap < period) period = gap;
+  if (touching && pinching) {
+    const Track &a = tr[pidA], &b = tr[pidB];
+    float d = std::hypot(b.x[b.head] - a.x[a.head], b.y[b.head] - a.y[a.head]);
+    int64_t ev = std::max(a.t[a.head], b.t[b.head]);
+    if (!on) {
+      on = true; sharp = hiT.t != 0; frames = late = 0; begin = vs; fingerT = 0; up0 = upN;
+      ageSum = ageMax = errSum = errMax = gapMax = 0; delay = -1; z0 = zoom; d0 = d;
+      return;
+    }
+    frames++;
+    if (gap > period * 3 / 2) late++;
+    gapMax = std::max(gapMax, gap / 1e6);
+    double age = nowMs() - ev / 1e6;
+    ageSum += age; ageMax = std::max(ageMax, age);
+    if (d0 > 1) {
+      float want = std::min(std::max(z0 * d / d0, 1.f), kMaxZoom);
+      double err = std::fabs(zoom / want - 1) * 100;
+      errSum += err; errMax = std::max(errMax, err);
+    }
+    if (!fingerT && std::fabs(d - d0) > 2) fingerT = ev;
+    if (fingerT && delay < 0 && std::fabs(zoom - z0) > .001f) delay = nowMs() - fingerT / 1e6;
+  } else if (on) {
+    on = false;
+    if (!frames) return;
+    FILE* f = fopen("/storage/emulated/0/rapide-zoom.txt", "a");
+    if (!f) return;
+    fprintf(f, "ms %.0f zoom %.2f>%.2f | frames %d late %d worst %.1f period %.1f | age %.1f/%.1f | err%% %.1f/%.1f | start %.1f | uploads %lld sharpAtStart %d\n",
+            (vs - begin) / 1e6, z0, zoom, frames, late, gapMax, period / 1e6, ageSum / frames, ageMax,
+            errSum / frames, errMax, delay, (long long) (upN - up0), (int) sharp);
+    fclose(f);
+  }
+}
+
 // Once per vsync: move by where the fingers were 5 ms ago.
 static void motionStep(int64_t now) {
   if (!touching || frozen) return;
@@ -1895,6 +1938,7 @@ static void frame(int64_t vsyncNs) {
   if (view != LIST && curFolder >= (int) folders.size()) view = LIST;
   double pb = nowMs();
   motionStep(vsyncNs);
+  pinchLog(vsyncNs);
   if (!dirty) return;
   dirty = false;
   frameNo++;
