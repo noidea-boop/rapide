@@ -63,6 +63,8 @@ static const float   kFlingMaxDt    = 0.05f;  // s, longest step integrated afte
 static const double  kVelWindowMs   = 80;     // release speed is measured over this much recent touch history
 static const double  kVelPauseMs    = 50;     // finger still this long before release: no fling
 
+static std::atomic<int> hiWaitMs{0}, hiDecMs{0}, hiUpMs{0};
+static std::atomic<int64_t> hiAsk{0};
 static double nowMs() {
   timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -850,10 +852,12 @@ static void drawTex(GLuint t, float x, float y, float w, float h) {
 // ------------------------------------------------------------------ upload thread
 static void processUp(Res& r, std::vector<Rdy>& out) {
   Rdy o{r.idx, r.pos, r.epoch, r.full, r.hi, 0, r.w, r.h};
+  const double u1 = nowMs();
   if (r.w > 0) o.t = upload(r, 0);
   if (r.hi && o.t) {   // mipmaps: the big texture can be drawn small without shimmer
     glGenerateMipmap(GL_TEXTURE_2D);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    hiUpMs = (int) (nowMs() - u1);
   }
   out.push_back(o);
   r.px.p.reset();
@@ -1101,6 +1105,7 @@ static void worker(int id) {
     if (kind == 1) {
       r.pos = fr.pos; r.full = true; r.hi = fr.hi;
       decodeFile(fr.path.c_str(), fr.mode, false, fr.w, fr.h, r);
+      if (fr.hi) { hiWaitMs = (int) (d0 - (double) hiAsk.load()); hiDecMs = (int) (nowMs() - d0); }
       int64_t us = (int64_t) ((nowMs() - d0) * 1000);
       fdN++; fdUs += us;
       int64_t m = fdMaxUs.load();
@@ -1298,7 +1303,8 @@ static void requestHi() {
   {
     std::lock_guard<std::mutex> lk(mu);
     FullReq q{idx, viewPos, epoch, true, hiCap, hiCap, imgs[idx].path, (uint8_t) colorMode};
-    if (zoom > 1.001f) fullQ.push_front(q); else fullQ.push_back(q);
+    hiAsk = (int64_t) nowMs();
+    fullQ.push_front(q);   // the photo on screen goes first; the other workers take the neighbours
   }
   cv.notify_all();
 }
@@ -1924,7 +1930,7 @@ static void drawView() {
       stage = 2;
       struct stat st{}; stat(imgs[idx].path.c_str(), &st);
       if (FILE* f = fopen("/storage/emulated/0/rapide-load.txt", "a")) {
-        fprintf(f, "file %.1f MB | screen %.0f ms | zoom-sharp %.0f ms | %dx%d\n", st.st_size / 1e6, scr, nowMs() - t0, hiT.w, hiT.h);
+        fprintf(f, "file %.1f MB | screen %.0f ms | zoom-sharp %.0f ms | %dx%d | wait %d decode %d upload %d\n", st.st_size / 1e6, scr, nowMs() - t0, hiT.w, hiT.h, hiWaitMs.load(), hiDecMs.load(), hiUpMs.load());
         fclose(f);
       }
     }
