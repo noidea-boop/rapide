@@ -811,6 +811,10 @@ static void drawTex(GLuint t, float x, float y, float w, float h) {
 static void processUp(Res& r, std::vector<Rdy>& out) {
   Rdy o{r.idx, r.pos, r.epoch, r.full, r.hi, 0, r.w, r.h};
   if (r.w > 0) o.t = upload(r, 0);
+  if (r.hi && o.t) {   // mipmaps: the big texture can be drawn small without shimmer
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+  }
   out.push_back(o);
   r.px.p.reset();
   r.px.n = 0;
@@ -1196,7 +1200,7 @@ static float lsq2(const Track& k, const float* p) {
   return d > 1e-12 ? (float)((s0 * r1 - s1 * r0) / d) : 0.f;
 }
 static int actId, pidA, pidB; static bool fresh, frozen;
-static Fling panX_f, panY_f; static int64_t panT;
+static Fling panX_f, panY_f; static int64_t panT, pinchEnd;
 static float releaseVel(const Track& k, const float* p, int64_t up) {
   Track q = k; q.head = (k.head + 31) & 31; q.n--;   // the lift-off event is not a movement
   if (q.n < 2 || up - q.t[q.head] > 40000000) return 0;
@@ -1253,7 +1257,8 @@ static void requestHi() {
   hiReqIdx = idx;
   {
     std::lock_guard<std::mutex> lk(mu);
-    fullQ.push_front(FullReq{idx, viewPos, epoch, true, hiCap, hiCap, imgs[idx].path, (uint8_t) colorMode});
+    FullReq q{idx, viewPos, epoch, true, hiCap, hiCap, imgs[idx].path, (uint8_t) colorMode};
+    if (zoom > 1.001f) fullQ.push_front(q); else fullQ.push_back(q);
   }
   cv.notify_all();
 }
@@ -1439,6 +1444,7 @@ static bool startPinch(AInputEvent* e, int skip) {
   pinchDist = std::hypot(x1 - x0, y1 - y0);
   pidA = AMotionEvent_getPointerId(e, a) & 15; pidB = AMotionEvent_getPointerId(e, b) & 15;
   pinching = true;
+  fresh = true;
   gestureZoom = true;
   moved = true;
   return true;
@@ -1481,7 +1487,8 @@ static void motionStep(int64_t now) {
   float x, y, x2, y2;
   if (pinching) {
     at(tr[pidA], now - 5000000, x, y); at(tr[pidB], now - 5000000, x2, y2);
-    pinchMove(x, y, x2, y2);
+    if (fresh) { pinchX = (x + x2) * .5f; pinchY = (y + y2) * .5f; pinchDist = std::hypot(x2 - x, y2 - y); fresh = false; }
+    else pinchMove(x, y, x2, y2);
   } else if (moved) {
     at(tr[actId], now - 5000000, x, y);
     if (fresh) { tlx = x; tly = y; fresh = false; }
@@ -1527,12 +1534,14 @@ static int32_t onInput(android_app*, AInputEvent* e) {
         actId = AMotionEvent_getPointerId(e, up == 0 ? 1 : 0) & 15;
         moved = true; fresh = true;
         panStartX = panX;
+        pinchEnd = et; tr[actId].n = 1;   // forget the pinch motion
       }
     } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
       touching = false;   // the system took the gesture (back/home swipe)
       pinching = false;
       flingVel = 0;
     } else if (action == AMOTION_EVENT_ACTION_UP) {
+      bool pinching_at_up = pinching;
       touching = false;
       pinching = false;
       flingVel = 0;
@@ -1541,7 +1550,7 @@ static int32_t onInput(android_app*, AInputEvent* e) {
         float vx = releaseVel(k, k.x, et), vy = releaseVel(k, k.y, et);
         if (view != VIEW) {
           if (fabsf(vy) > kFlingMinVel * dp) { listF = makeFling(vy); listT = et; flingVel = -vy; }
-        } else if (zoom > 1.001f && !gestureZoom) { panX_f = makeFling(vx); panY_f = makeFling(vy); panT = et; }
+        } else if (zoom > 1.001f && !pinching_at_up && (!gestureZoom || et - pinchEnd > 100000000)) { panX_f = makeFling(vx); panY_f = makeFling(vy); panT = et; }
       }
       if (ignoreTouch) {}
       else if (!moved) { if (!sideTouch && !caughtFling) tap(x, y); }
@@ -1814,12 +1823,8 @@ static void drawView() {
   if (FTex* f = fullFor(idx)) { t = f->t; w = f->w; h = f->h; }
   else if (slots[idx].st == S_READY) { Slot& s = slots[idx]; t = s.t; w = s.w; h = s.h; s.use = frameNo; }
   clampPan();   // also after rotation or when the texture changes
-  if (zoom > 1.001f) {
-    requestHi();
-    float fw, fh;
-    // No mipmaps, so a big texture shown much smaller than its size shimmers: use it only once it is at most 2x what is on screen.
-    if (hiT.t && hiReqIdx == idx && fitSize(fw, fh) && hiT.w <= 2.f * fw * zoom) { t = hiT.t; w = hiT.w; h = hiT.h; }
-  }
+  if (zoom > 1.001f || (!touching && fullFor(idx))) requestHi();   // ready before the first pinch
+  if (zoom > 1.001f && hiT.t && hiReqIdx == idx) { t = hiT.t; w = hiT.w; h = hiT.h; }
   if (t && w > 0 && h > 0) {
     float s = std::min((float) curW / w, (float) curH / h) * zoom;
     float dw = w * s, dh = h * s;
@@ -1910,7 +1915,10 @@ static void frame(int64_t vsyncNs) {
   if (touching && moved) { double l = t0 - evMs; if (l >= 0 && l < 200) { latSum += l; latN++; if (l > latMax) latMax = l; } }
   if (view == VIEW && !touching && (panX_f.dur > 0 || panY_f.dur > 0)) {
     float u = std::max((vsyncNs - panT) / 1e9f, 0.f);
-    panX += step(panX_f, u); panY += step(panY_f, u); clampPan(); dirty = true;
+    float nx = panX + step(panX_f, u), ny = panY + step(panY_f, u);
+    panX = nx; panY = ny; clampPan(); dirty = true;
+    if (panX != nx) panX_f.dur = 0;
+    if (panY != ny) panY_f.dur = 0;
   }
   if (view != VIEW) {
     scrollBy(0);   // re-clamp (rotation, rescan)
