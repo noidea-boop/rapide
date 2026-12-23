@@ -1929,10 +1929,6 @@ static void frame(int64_t vsyncNs) {
   if (surf == EGL_NO_SURFACE) return;
   // Touch events wait in the input queue until the looper gets to them, which can be right AFTER this vsync callback.
   // Reading the queue here makes every frame draw the newest finger position.
-  if (app->inputQueue) {
-    inFrameRead = true; app->inputPollSource.process(app, &app->inputPollSource); inFrameRead = false;
-    if (AInputQueue_hasEvents(app->inputQueue) > 0) leftN++;
-  }
   double t0 = nowMs();
   EGLint w = 0, h = 0;
   eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
@@ -1950,6 +1946,14 @@ static void frame(int64_t vsyncNs) {
   if (drain()) dirty = true;
   if (view != LIST && curFolder >= (int) folders.size()) view = LIST;
   double pb = nowMs();
+  if (app->inputQueue) {
+    if (touching && (moved || pinching)) {   // give this frame's touch batch up to 4 ms to arrive
+      double w0 = nowMs();
+      while (AInputQueue_hasEvents(app->inputQueue) <= 0 && nowMs() - w0 < 4) usleep(250);
+    }
+    inFrameRead = true; app->inputPollSource.process(app, &app->inputPollSource); inFrameRead = false;
+    if (AInputQueue_hasEvents(app->inputQueue) > 0) leftN++;
+  }
   motionStep(vsyncNs);
   pinchLog(vsyncNs);
   if (!dirty) return;
